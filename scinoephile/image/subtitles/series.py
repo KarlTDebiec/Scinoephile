@@ -370,7 +370,7 @@ class ImageSeries(Series[ImageSubtitle, "ImageSeries"]):
         ) as staging_dir_name:
             staging_dir_path = Path(staging_dir_name)
             image_paths = []
-            for i, event in enumerate(self, 1):
+            for i, event in enumerate(self.events, 1):
                 image_path = staging_dir_path / f"{i:04d}.png"
                 event.img.save(image_path)
                 image_paths.append(image_path)
