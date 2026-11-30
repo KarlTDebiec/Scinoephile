@@ -212,7 +212,7 @@ class Series[TEvent: Subtitle, TBlock: Series](SSAFile):
             duration = self.events[-1].end - self.events[0].start
 
         string = ""
-        for i, event in enumerate(self, 1):
+        for i, event in enumerate(self.events, 1):
             text = event.text_with_newline.replace("\n", " ")
             string += (
                 f"{i:2d} | "
