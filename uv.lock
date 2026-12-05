@@ -3322,14 +3322,15 @@ wheels = [
 
 [[package]]
 name = "ten-vad"
-version = "1.0.6.9"
+version = "1.0.6.10"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/e5/5b/18d47d6794a5d27e72b403ea1d40b315188cf9a97cf5be8abc53d709a745/ten_vad-1.0.6.9.tar.gz", hash = "sha256:0c80936314b75bbcc3c478ad45540fcd6a86b7de87147ff481faa1c9beee191e", size = 2557167, upload-time = "2026-10-09T08:56:55.105Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/13/fb/9faecc8fcc9448ab21fdcfa70aecd486b3a74cc3a24a10986d0e4d159a38/ten_vad-1.0.6.10.tar.gz", hash = "sha256:bc2c05d1711f4ba530ab50d32f5b5784e29ca8fde285b6017c21c16c5e9f8d9a", size = 4178586, upload-time = "2026-11-27T07:17:11.742Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/8d/6f/1329999e60ce548357ad844e52a648b5142c7e014bf754aefdc058055cfd/ten_vad-1.0.6.9-py3-none-any.whl", hash = "sha256:e581a6db0042000fb6a33e44d27aa0d16b488df0728614b03817060e772dc645", size = 1280556, upload-time = "2026-10-09T08:56:53.935Z" },
+    { url = "https://files.pythonhosted.org/packages/2b/44/b158d4fb03e5587dfb486c571aa861df28a1281e2e9dbd6b426fb9a44b9b/ten_vad-1.0.6.10-py3-none-any.whl", hash = "sha256:63c7db943d432b6d641f51bc8d1931c68302aee2da8e6a92d2ff33aee3828150", size = 1291654, upload-time = "2026-11-27T07:17:09.386Z" },
+    { url = "https://files.pythonhosted.org/packages/c4/e7/c8c0317eb02fbc908f3c6958e22ee16f574ee6335b4abc8d9dd8d295a830/ten_vad-1.0.6.10-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:17354cbd0a612ce3185f858f1077936b42392b29141767d633fd119d6812eca3", size = 7085599, upload-time = "2026-11-27T07:17:10.652Z" },
 ]
 
 [[package]]
