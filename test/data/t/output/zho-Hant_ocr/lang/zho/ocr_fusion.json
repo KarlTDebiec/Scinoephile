@@ -2802,7 +2802,7 @@
     },
     "answer": {
       "output": "誰？",
-      "note": "按預期融合 OCR 文本。"
+      "note": "省略了 Google Lens OCR 中存在但 PaddleOCR 中不存在的换行符。"
     },
     "difficulty": 1,
     "verified": true
