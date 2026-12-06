@@ -11,6 +11,7 @@ from os import fsync, remove
 from pathlib import Path
 from shutil import move, rmtree
 from tempfile import NamedTemporaryFile, mkdtemp
+from time import sleep
 from typing import TextIO, cast
 
 __all__ = [
@@ -100,7 +101,8 @@ def open_atomic_text_file(
 
     The temporary file is created beside the output so replacement remains on the
     same filesystem. It is flushed and synchronized before replacement, and removed
-    if writing fails.
+    if writing fails. Windows access and sharing failures are retried briefly to
+    allow concurrent readers or writers to release their handles.
 
     Arguments:
         output_path: path to replace after writing succeeds
@@ -124,7 +126,14 @@ def open_atomic_text_file(
             yield cast(TextIO, temp_file)
             temp_file.flush()
             fsync(temp_file.fileno())
-        temp_path.replace(output_path)
+        for attempt in range(7):
+            try:
+                temp_path.replace(output_path)
+                break
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32, 33) or attempt == 6:
+                    raise
+                sleep(0.01 * 2**attempt)
     except BaseException:
         temp_path.unlink(missing_ok=True)
         raise
