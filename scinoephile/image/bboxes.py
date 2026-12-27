@@ -30,7 +30,7 @@ def get_bboxes(img: Image.Image) -> list[Bbox]:  # noqa: PLR0912, PLR0915
         bboxes
     """
     grayscale, alpha = get_grayscale_and_alpha_arrs(img)
-    fill_color, _outline = get_fill_and_outline_colors(grayscale, alpha)
+    fill_color, outline_color = get_fill_and_outline_colors(grayscale, alpha)
     white_mask = get_fill_color_mask_arr(grayscale, alpha, fill_color)
 
     # Determine top and bottom of each line separated by whitespace
@@ -120,6 +120,10 @@ def get_bboxes(img: Image.Image) -> list[Bbox]:  # noqa: PLR0912, PLR0915
     bboxes: list[Bbox] = []
     for y1, y2 in final_lines:
         line_mask = white_mask[y1:y2]
+        if fill_color > outline_color:
+            midpoint = (fill_color + outline_color) / 2
+            light_mask = (alpha[y1:y2] > 0) & (grayscale[y1:y2] > midpoint)
+            _recover_faint_horizontal_strokes(line_mask, light_mask)
         sections = []
         section = None
         for i, white_pixels in enumerate(np.sum(line_mask, axis=0)):
@@ -162,3 +166,29 @@ def get_merged_bbox(bboxes: list[Bbox]) -> Bbox:
         y1=min(bbox.y1 for bbox in bboxes),
         y2=max(bbox.y2 for bbox in bboxes),
     )
+
+
+def _recover_faint_horizontal_strokes(fill: np.ndarray, light: np.ndarray):
+    """Recover a thin stroke such as 一 when only its tip matches the fill.
+
+    Arguments:
+        fill: single-line fill mask to extend in place
+        light: visible pixels closer to the fill than to the outline
+    """
+    edges = np.flatnonzero(np.diff(light.any(axis=0), prepend=False, append=False))
+    for start, stop in edges.reshape(-1, 2):
+        width = stop - start
+        core = np.flatnonzero(fill[:, start:stop].any(axis=0))
+        # Keep separate components and ordinary antialiased edges unchanged
+        if (
+            not core.size
+            or core.size * 2 >= width
+            or core[-1] - core[0] + 1 != core.size
+        ):
+            continue
+
+        # Require one continuous stroke across a wide, shallow region
+        stroke = light[:, start:stop]
+        rows = np.flatnonzero(stroke.any(axis=1))
+        if width >= 4 * (rows[-1] - rows[0] + 1) and stroke.all(axis=1).any():
+            fill[:, start:stop] |= stroke

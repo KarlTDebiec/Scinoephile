@@ -27,6 +27,27 @@ from test.helpers.ocr_validation import (
 _HTMX = {"HX-Request": "true"}
 
 
+def test_editor_matches_light_strokes_on_shadowed_subtitles(tmp_path: Path):
+    """Use the same source colors for character detection and the editable text.
+
+    Arguments:
+        tmp_path: isolated image and validation data
+    """
+    images_path = make_ocr_html_dir(tmp_path, text="小")
+    img = Image.new("LA", (12, 6), (255, 0))
+    img.paste((16, 255), (0, 0, 9, 6))
+    img.paste((33, 255), (1, 1, 8, 5))
+    img.paste((218, 255), (3, 1, 6, 5))
+    img.save(images_path / "0001.png")
+
+    session = _session(images_path, tmp_path)
+    page = create_app(session).test_client().get("/")
+
+    assert session.subtitle_row(0).boxes == (Bbox(x1=3, x2=6, y1=1, y2=5),)
+    assert b"--glyph-fill: rgb(218, 218, 218)" in page.data
+    assert b"--glyph-edge: rgb(16, 16, 16)" in page.data
+
+
 @mark.parametrize(
     ("new_index", "separate_block", "swap"),
     [

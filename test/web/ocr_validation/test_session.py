@@ -398,6 +398,62 @@ def test_hanzi_suggestion_remains_unapproved_and_can_be_adjusted(
     assert "怕" in session.manager.char_dims_by_n[4]
 
 
+def test_seven_box_hanzi_selection(tmp_path: Path):
+    """Keep the final stroke tip of 单 separate from the following 眼 on reload.
+
+    Arguments:
+        tmp_path: temporary directory path
+    """
+    html_dir_path = make_ocr_html_dir(tmp_path, text="单眼")
+    cache_dir_path = tmp_path / "cache"
+    image = Image.new("LA", (110, 60), (16, 255))
+    # Faint strokes connect the tips and intersections of the horizontal lines
+    image.paste((194, 255), (0, 39, 50, 40))
+    image.paste((194, 255), (8, 13, 43, 14))
+    for rect in [
+        (0, 40, 2, 41),
+        (8, 13, 10, 36),
+        (14, 3, 20, 12),
+        (23, 14, 26, 54),
+        (28, 3, 37, 14),
+        (39, 12, 43, 35),
+        (45, 37, 50, 40),
+        (59, 5, 75, 50),
+        (80, 4, 108, 52),
+    ]:
+        image.paste((218, 255), rect)
+    image.save(html_dir_path / "0001.png")
+    session = OcrValidationSession.from_dir_path(
+        html_dir_path, validation_data_dir_path=cache_dir_path
+    )
+    clear_validation_data(session)
+
+    row = session.subtitle_row(0)
+    assert isinstance(row.concern, CharDimsConcern)
+    assert row.concern.n_bboxes == 7
+    dims = row.concern.dims
+    row = session.resolve_char_concern(0, action="contract", n_bboxes=7)
+    assert isinstance(row.concern, CharDimsConcern)
+    assert row.concern.n_bboxes == 6
+    row = session.resolve_char_concern(0, action="expand", n_bboxes=6)
+    assert isinstance(row.concern, CharDimsConcern)
+    assert row.concern.n_bboxes == 7
+    assert not (cache_dir_path / "char_dims_7.csv").exists()
+
+    row = session.resolve_char_concern(0, action="accept", n_bboxes=7)
+    assert isinstance(row.concern, CharDimsConcern)
+    assert row.concern.char == "眼"
+    assert row.concern.n_bboxes == 2
+    reopened = OcrValidationSession.from_dir_path(
+        html_dir_path, validation_data_dir_path=cache_dir_path
+    )
+    assert reopened.manager.user_char_dims_by_n[7]["单"] == {dims}
+    reopened.subtitle_row(0)
+    boxes = reopened.series.events[0].bboxes
+    assert boxes is not None
+    assert boxes[0] == Bbox(0, 50, 3, 54)
+
+
 def test_contract_char_dims_reduces_selection(tmp_path: Path, monkeypatch: MonkeyPatch):
     """Test contracting character dimensions reduces the selected bbox count.
 

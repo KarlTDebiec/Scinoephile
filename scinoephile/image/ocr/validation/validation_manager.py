@@ -13,7 +13,12 @@ from scinoephile.common.validation import val_input_dir_path, val_output_dir_pat
 from scinoephile.core import ScinoephileError
 from scinoephile.core.paths import get_runtime_data_root_path
 from scinoephile.core.text import RE_HANZI, WHITESPACE_CHARS
+from scinoephile.image.bbox import Bbox
 from scinoephile.image.bboxes import get_bboxes, get_merged_bbox
+from scinoephile.image.colors import (
+    get_fill_and_outline_colors,
+    get_grayscale_and_alpha_arrs,
+)
 from scinoephile.image.subtitles import ImageSeries, ImageSubtitle
 
 from .char_cursor import CharCursor
@@ -37,7 +42,7 @@ __all__ = ["MAX_CHAR_DIM_BBOXES", "ValidationManager"]
 
 logger = getLogger(__name__)
 
-MAX_CHAR_DIM_BBOXES = 6
+MAX_CHAR_DIM_BBOXES = 7
 """Maximum supported bbox count for one character."""
 
 
@@ -329,24 +334,32 @@ class ValidationManager:
         Returns:
             whether a match was found
         """
-        for n_bboxes in self.char_dims_by_n.keys():
-            if cursor.bbox_idx + n_bboxes > len(cursor.bboxes):
-                break
+        # Keep the shortest exact match unless the image shows a detached stroke tip
+        has_tip = _has_trailing_stroke_tip(cursor)
+        fuzzy_match = None
+        for n_bboxes in sorted(self.char_dims_by_n, reverse=has_tip):
+            ok_dims = self.char_dims_by_n[n_bboxes].get(cursor.char)
+            if not ok_dims or cursor.bbox_idx + n_bboxes > len(cursor.bboxes):
+                continue
             bbox_grp = cursor.bbox_grp(n_bboxes)
             dims = get_dims_tuple(bbox_grp)
-            ok_dims = self.char_dims_by_n[n_bboxes].get(cursor.char, set())
+            if dims in ok_dims:
+                break
+            if fuzzy_match is None and can_auto_approve_char_dims(dims, ok_dims):
+                fuzzy_match = bbox_grp, dims
+        else:
+            if fuzzy_match is None:
+                return False
+            bbox_grp, dims = fuzzy_match
+            if len(bbox_grp) == 1 and has_tip:
+                return False
+            self.update_char_dims(cursor.char, dims)
 
-            if dims not in ok_dims:
-                if not can_auto_approve_char_dims(dims, ok_dims):
-                    continue
-                self.update_char_dims(cursor.char, dims)
-
-            cursor.bboxes[cursor.bbox_idx : cursor.bbox_idx + n_bboxes] = [
-                get_merged_bbox(bbox_grp)
-            ]
-            cursor.advance(n_chars=1, n_bboxes=1)
-            return True
-        return False
+        cursor.bboxes[cursor.bbox_idx : cursor.bbox_idx + len(bbox_grp)] = [
+            get_merged_bbox(bbox_grp)
+        ]
+        cursor.advance(n_chars=1, n_bboxes=1)
+        return True
 
     def suggest_char_n_bboxes(self, cursor: CharCursor) -> int:
         """Suggest an initial Hanzi selection without approving dimensions.
@@ -356,10 +369,8 @@ class ValidationManager:
         Returns:
             suggested number of bboxes, defaulting to one when uncertain
         """
-        if not RE_HANZI.fullmatch(cursor.char):
-            return 1
         boxes = cursor.bboxes
-        if cursor.bbox_idx >= len(boxes):
+        if cursor.bbox_idx >= len(boxes) or not RE_HANZI.fullmatch(cursor.char):
             return 1
 
         # Estimate this subtitle's font size and the current character's width
@@ -384,7 +395,11 @@ class ValidationManager:
             if full_widths:
                 target_width = median(full_widths)
         first = boxes[cursor.bbox_idx]
-        if target_width <= 0 or first.width >= 0.85 * target_width:
+        if target_width <= 0:
+            return 1
+        if first.width >= 0.85 * target_width:
+            if _has_trailing_stroke_tip(cursor):
+                return 2
             return 1
 
         # Consider only nearby components on the same line, within one glyph
@@ -393,16 +408,12 @@ class ValidationManager:
         max_count = min(MAX_CHAR_DIM_BBOXES, len(boxes) - cursor.bbox_idx)
         merged = first
         for count in range(2, max_count + 1):
-            previous = boxes[cursor.bbox_idx + count - 2]
             following = boxes[cursor.bbox_idx + count - 1]
-            gap = following.x1 - previous.x2
-            if gap < 0 or gap > max(2, 0.15 * font_height):
+            if following.x2 - first.x1 > 1.25 * target_width:
                 break
-            if following.y1 >= merged.y2 or following.y2 <= merged.y1:
+            if not _can_extend_hanzi(cursor.sub, merged, following, font_height):
                 break
             merged = get_merged_bbox([merged, following])
-            if merged.width > 1.25 * target_width:
-                break
             distance = abs(merged.width - target_width)
             if distance <= 0.25 * target_width and distance < best_distance:
                 best_count = count
@@ -686,3 +697,69 @@ class ValidationManager:
         # Otherwise write to runtime data
         self.validation_data_dir_path.mkdir(parents=True, exist_ok=True)
         return self.validation_data_dir_path
+
+
+def _can_extend_hanzi(
+    sub: ImageSubtitle, left: Bbox, right: Bbox, font_height: int
+) -> bool:
+    """Check whether the next box could be another part of this Hanzi.
+
+    Arguments:
+        sub: subtitle containing the original image
+        left: combined boxes selected so far
+        right: next candidate box
+        font_height: estimated character height in pixels
+    Returns:
+        whether the boxes are close or joined by a faint stroke
+    """
+    gap = right.x1 - left.x2
+    top = min(left.y1, right.y1)
+    bottom = max(left.y2, right.y2)
+    if gap < 0 or bottom - top > 1.25 * font_height:
+        return False
+
+    # Ends are exclusive, so a detached stroke tip can touch the next row
+    if (
+        gap <= max(2, 0.15 * font_height)
+        and right.y1 <= left.y2
+        and left.y1 <= right.y2
+    ):
+        return True
+
+    # A thin stroke can miss the fill mask, leaving only its tips and intersections
+    grayscale, alpha = get_grayscale_and_alpha_arrs(sub.img)
+    fill, outline = get_fill_and_outline_colors(grayscale, alpha)
+    region = (slice(top, bottom), slice(left.x2, right.x1))
+    shades = grayscale[region]
+    if not shades.size or shades.shape[1] != gap:
+        return False
+    faint = (alpha[region] > 0) & (shades > (fill + outline) / 2) & (shades < fill)
+    return bool(faint.any(axis=0).all())
+
+
+def _has_trailing_stroke_tip(cursor: CharCursor) -> bool:
+    """Check whether a tiny box continues a Hanzi stroke across a faint gap.
+
+    Arguments:
+        cursor: current character and unmerged boxes
+    Returns:
+        whether a visible stroke connects the two boxes on the same row
+    """
+    boxes = cursor.bbox_grp(2)
+    if len(boxes) != 2 or not RE_HANZI.fullmatch(cursor.char):
+        return False
+    body, tip = boxes
+    gap = tip.x1 - body.x2
+    if not 0 < gap <= 2 or max(tip.width, tip.height) > 0.15 * body.height:
+        return False
+    top = max(body.y1, tip.y1)
+    bottom = min(body.y2, tip.y2)
+    if top >= bottom:
+        return False
+
+    # Include one column of each box to distinguish a stroke from nearby punctuation
+    grayscale, alpha = get_grayscale_and_alpha_arrs(cursor.sub.img)
+    fill, outline = get_fill_and_outline_colors(grayscale, alpha)
+    region = (slice(top, bottom), slice(body.x2 - 1, tip.x1 + 1))
+    visible = (alpha[region] > 0) & (grayscale[region] > (fill + outline) / 2)
+    return visible.shape[1] == gap + 2 and bool(visible.all(axis=1).any())

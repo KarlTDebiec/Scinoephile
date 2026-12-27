@@ -76,23 +76,41 @@ def get_fill_and_outline_colors(
     """
     mask = alpha != 0
     values = grayscale[mask]
-    if values.size == 0:
-        return 255, 0
     hist = np.bincount(values, minlength=256)
     return get_fill_and_outline_colors_from_hist(hist)
 
 
 def get_fill_and_outline_colors_from_hist(hist: np.ndarray) -> tuple[int, int]:
-    """Get fill and outline grayscale values from a histogram.
+    """Find the dominant light fill and dark outline in a subtitle palette.
+
+    A dark drop shadow can outnumber the fill pixels. Use Otsu's threshold to
+    separate light and dark shades, then choose the mode of each group so
+    antialiased edges do not shift the measured colors.
 
     Arguments:
-        hist: grayscale histogram
+        hist: grayscale histogram of visible pixels
     Returns:
-        Fill and outline grayscale values
+        fill and outline grayscale values
     """
-    if hist.size == 0 or np.sum(hist) == 0:
+    levels = np.flatnonzero(hist)
+    if levels.size == 0:
         return 255, 0
-    fill, outline = map(int, np.argsort(hist)[-2:])
-    if outline > fill:
-        fill, outline = outline, fill
-    return fill, outline
+    if levels.size == 1:
+        fill = int(levels[0])
+        if fill < 128:
+            return fill, 255
+        return fill, 0
+
+    # Only split between occupied levels so both groups contain pixels
+    counts = hist[levels].astype(np.float64)
+    weights = counts.cumsum()
+    sums = (levels * counts).cumsum()
+    dark = weights[:-1]
+    light = weights[-1] - dark
+    dark_mean = sums[:-1] / dark
+    light_mean = (sums[-1] - sums[:-1]) / light
+    variance = dark * light * (light_mean - dark_mean) ** 2
+    split = int(variance.argmax()) + 1
+    fill = levels[split:][counts[split:].argmax()]
+    outline = levels[:split][counts[:split].argmax()]
+    return int(fill), int(outline)

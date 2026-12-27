@@ -27,8 +27,10 @@ def clear_validation_data(session: OcrValidationSession):
     Arguments:
         session: OCR validation session
     """
-    session.manager.char_dims_by_n = {n: {} for n in range(1, 6)}
-    session.manager.user_char_dims_by_n = {n: {} for n in range(1, 6)}
+    for dims in session.manager.char_dims_by_n.values():
+        dims.clear()
+    for dims in session.manager.user_char_dims_by_n.values():
+        dims.clear()
     session.manager.char_grp_dims_by_n = {}
     session.manager.user_char_grp_dims_by_n = {}
     session.manager.char_pair_gaps = {}
