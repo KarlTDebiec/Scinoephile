@@ -37,7 +37,7 @@ AUDIT_REVIEW_SERVE_LOCALIZATIONS: dict[str, dict[str, str]] = {
             "需要安装 'web' 可选依赖。默认地址：http://127.0.0.1:5020/。"
             "只有在浏览器中启动校对或审核时才会请求语言模型。"
         ),
-        "original subtitle SRT file (read-only)": "原始字幕 SRT 文件（只读）",
+        "original subtitle SRT file (editable)": "原始字幕 SRT 文件（可编辑）",
         "proofread SRT output": "校对后的 SRT 输出",
         "proofreading JSON file (created if missing)": "校对 JSON 文件（不存在时创建）",
         "audit JSON file (created if missing)": "审核 JSON 文件（不存在时创建）",
@@ -56,7 +56,7 @@ AUDIT_REVIEW_SERVE_LOCALIZATIONS: dict[str, dict[str, str]] = {
             "需要安裝 'web' 選用相依套件。預設網址：http://127.0.0.1:5020/。"
             "只有在瀏覽器中啟動校對或稽核時才會請求語言模型。"
         ),
-        "original subtitle SRT file (read-only)": "原始字幕 SRT 檔（唯讀）",
+        "original subtitle SRT file (editable)": "原始字幕 SRT 檔（可編輯）",
         "proofread SRT output": "校對後的 SRT 輸出",
         "proofreading JSON file (created if missing)": "校對 JSON 檔（不存在時建立）",
         "audit JSON file (created if missing)": "稽核 JSON 檔（不存在時建立）",
@@ -104,7 +104,7 @@ class AuditReviewServeCli(ScinoephileCliBase):
             dest="infile_path",
             required=True,
             type=input_file_arg(),
-            help="original subtitle SRT file (read-only)",
+            help="original subtitle SRT file (editable)",
         )
         groups["input arguments"].add_argument(
             "--proofreading-json",
@@ -164,7 +164,7 @@ class AuditReviewServeCli(ScinoephileCliBase):
         """Open the subtitle project and start its local editor.
 
         Arguments:
-            infile_path: immutable source subtitles
+            infile_path: editable source subtitles
             outfile_path: edited subtitle output
             proofreading_json_path: proofreading test-case file
             audit_json_path: audit test-case file

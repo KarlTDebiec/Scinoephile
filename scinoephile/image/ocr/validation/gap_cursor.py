@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from scinoephile.core.text import WHITESPACE_CHARS
 from scinoephile.image.bbox import Bbox
@@ -30,6 +30,7 @@ class GapCursor:
         char_2: second character
         gap: gap size
         gap_chars: observed gap characters
+        pending_groups: character counts for grouped boxes still to visit
     """
 
     sub: ImageSubtitle
@@ -56,6 +57,8 @@ class GapCursor:
     """Gap size."""
     gap_chars: str = ""
     """Observed gap characters."""
+    pending_groups: dict[int, int] = field(default_factory=dict)
+    """Remaining multi-character boxes from the character scan."""
 
     @property
     def bboxes(self) -> list[Bbox]:
@@ -168,6 +171,8 @@ class GapCursor:
             text[self.char_1_idx] in WHITESPACE_CHARS or text[self.char_1_idx] == "\n"
         ):
             self.char_1_idx += 1
+        # Apply each group's offset once, even when rechecking the same gap
+        self.char_1_idx += self.pending_groups.pop(self.bbox_1_idx, 1) - 1
         if self.char_1_idx >= len(text) - 1:
             return False
         self.char_1 = text[self.char_1_idx]

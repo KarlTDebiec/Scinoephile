@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from scinoephile.image.bbox import Bbox
 from scinoephile.image.subtitles import ImageSubtitle
@@ -31,6 +31,8 @@ class CharCursor:
     """Current character index."""
     bbox_idx: int = 0
     """Current bbox index."""
+    group_sizes: dict[int, int] = field(default_factory=dict, init=False)
+    """Character counts for grouped boxes, keyed by box position."""
 
     @property
     def bboxes(self) -> list[Bbox]:
@@ -57,6 +59,8 @@ class CharCursor:
             n_chars: number of characters to advance
             n_bboxes: number of bboxes to advance
         """
+        if n_chars > 1 and n_bboxes == 1:
+            self.group_sizes[self.bbox_idx] = n_chars
         self.char_idx += n_chars
         self.bbox_idx += n_bboxes
 

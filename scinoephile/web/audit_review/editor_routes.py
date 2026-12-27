@@ -51,6 +51,24 @@ def register_editor_routes(app: FlaskApp, audit: ReviewAuditProject):
             return flask.render_template("error.html", message=str(exc)), 400
         return flask.render_template(template, **view)
 
+    @app.get("/images/<int:index>.png")
+    def source_image(index: int):
+        """Return one known subtitle PNG from the adjacent image directory.
+
+        Arguments:
+            index: one-based subtitle number
+        Returns:
+            original PNG or a missing-image response
+        """
+        image_path = audit.images.paths.get(index)
+        if (
+            image_path is None
+            or not image_path.is_file()
+            or image_path.resolve() != image_path
+        ):
+            return flask.abort(404)
+        return flask.send_file(image_path, mimetype="image/png")
+
     @app.post("/rows/<key>")
     def save_row(key: str):
         """Save one row without replacing other rows' unsaved forms.
@@ -75,6 +93,7 @@ def register_editor_routes(app: FlaskApp, audit: ReviewAuditProject):
             version = int(flask.request.form["version"])
             affected = audit.save(
                 key,
+                original=flask.request.form.get("original"),
                 reviewed=flask.request.form.get("reviewed", ""),
                 review_note=flask.request.form.get("review_note", ""),
                 notes=flask.request.form.get("notes", ""),
@@ -174,11 +193,14 @@ def _register_preview_routes(app: FlaskApp, audit: ReviewAuditProject):
         row = next((row for row in audit.rows() if row.key == key), None)
         if row is None:
             return flask.abort(404)
+        original = flask.request.form.get("original", row.original).replace(
+            "\r\n", "\n"
+        )
         reviewed = flask.request.form.get("reviewed", "").replace("\r\n", "\n")
-        if len(reviewed) > 1000:
+        if max(len(original), len(reviewed)) > 1000:
             flask.abort(400)
         return flask.render_template(
-            "_preview.html", row=replace(row, reviewed=reviewed)
+            "_preview.html", row=replace(row, original=original, reviewed=reviewed)
         )
 
 

@@ -56,6 +56,8 @@ class _SubtitleValidationState:
     """Gap validation cursor."""
     char_n_bboxes: int = 1
     """Number of bboxes selected for the current character concern."""
+    n_chars: int = 1
+    """Number of adjacent characters selected for one box."""
     concern: OcrConcern | None = None
     """Current validation concern."""
 
@@ -150,22 +152,27 @@ class OcrValidationSession:
                 if (
                     isinstance(previous, CharDimsConcern)
                     and isinstance(current, CharDimsConcern)
-                    and previous.char == current.char
+                    and previous.char[0] == current.char[0]
                     and previous.char_idx == current.char_idx
                     and previous.bbox_idx == current.bbox_idx
                 ):
                     state.char_n_bboxes = previous.n_bboxes
+                    state.n_chars = len(previous.char)
                     selection = self._char_dims_concern(state)
-                    if selection.dims == previous.dims:
+                    if (
+                        selection.dims == previous.dims
+                        and selection.char == previous.char
+                    ):
                         state.concern = selection
                     else:
                         state.char_n_bboxes = current.n_bboxes
+                        state.n_chars = 1
                 if (
                     previous != state.concern
                     or previous_text != sub.text
                     or previous_boxes != sub.bboxes
                     or isinstance(previous, CharDimsConcern)
-                    and previous.char in characters
+                    and previous.char[0] in characters
                 ):
                     affected.add(sub_idx)
         return affected
@@ -188,18 +195,23 @@ class OcrValidationSession:
         if not isinstance(state.concern, CharDimsConcern):
             raise ValueError(f"Subtitle {sub_idx} has no character concern.")
 
-        if action == "expand":
-            state.char_n_bboxes = self._validated_n_bboxes(state, n_bboxes + 1)
-            state.concern = self._char_dims_concern(state)
-            return self.subtitle_row(sub_idx)
-        if action == "contract":
-            state.char_n_bboxes = self._validated_n_bboxes(state, n_bboxes - 1)
-            state.concern = self._char_dims_concern(state)
-            return self.subtitle_row(sub_idx)
+        if n_bboxes != state.concern.n_bboxes:
+            raise ValueError("The box selection has changed.")
         if action == "accept":
             self._accept_char_dims(state, n_bboxes)
             return self.subtitle_row(sub_idx)
-        raise ValueError(f"Unrecognized character concern action: {action}")
+        if action == "expand" and state.concern.can_expand:
+            state.char_n_bboxes += 1
+        elif action == "contract" and state.concern.can_contract:
+            state.char_n_bboxes -= 1
+        elif action == "add-char" and state.concern.can_add_char:
+            state.n_chars += 1
+        elif action == "remove-char" and state.n_chars > 1:
+            state.n_chars -= 1
+        else:
+            raise ValueError(f"Invalid character concern action: {action}")
+        state.concern = self._char_dims_concern(state)
+        return self.subtitle_row(sub_idx)
 
     def resolve_gap_concern(self, sub_idx: int, *, action: str) -> SubtitleRowView:
         """Resolve the current spacing concern for one subtitle.
@@ -260,15 +272,26 @@ class OcrValidationSession:
         boxes = subtitle.bboxes or []
         concern = state.concern
         known_char_dims = ()
+        spacing_labels = None
         if isinstance(concern, CharDimsConcern):
             boxes = self._char_cursor(state).bbox_grp(concern.n_bboxes)
-            known_char_dims = tuple(
-                self.manager.char_dims_by_n.get(concern.n_bboxes, {}).get(
-                    concern.char, ()
-                )
-            )
+            if len(concern.char) > 1:
+                sizes = self.manager.char_grp_dims_by_n.get(len(concern.char), {})
+            else:
+                sizes = self.manager.char_dims_by_n.get(concern.n_bboxes, {})
+            known_char_dims = tuple(sizes.get(concern.char, ()))
         elif isinstance(concern, GapConcern):
-            boxes = self._gap_cursor(state).bbox_grp(2)
+            gap = self._gap_cursor(state)
+            boxes = gap.bbox_grp(2)
+            # Show whole boxes while training only their facing characters
+            groups = self._char_cursor(state).group_sizes
+            text = subtitle.text_with_newline
+            left_end = concern.char_1_idx + 1
+            right_start = concern.char_2_idx
+            spacing_labels = (
+                text[left_end - groups.get(gap.bbox_1_idx, 1) : left_end],
+                text[right_start : right_start + groups.get(gap.bbox_2_idx, 1)],
+            )
         return SubtitleRowView(
             sub_idx=sub_idx,
             number=entry.index,
@@ -284,6 +307,7 @@ class OcrValidationSession:
             text_font_size_px=self.text_font_size_px,
             text_letter_spacing_px=self.text_letter_spacing_px,
             known_char_dims=known_char_dims,
+            spacing_labels=spacing_labels,
         )
 
     def update_text(self, sub_idx: int, text: str) -> SubtitleRowView:
@@ -354,13 +378,16 @@ class OcrValidationSession:
             n_bboxes: number of selected bboxes
         """
         cursor = self._char_cursor(state)
-        n_bboxes = self._validated_n_bboxes(state, n_bboxes)
         bbox_grp = cursor.bbox_grp(n_bboxes)
         dims = get_dims_tuple(bbox_grp)
-        merged_bbox = get_merged_bbox(bbox_grp)
-        cursor.bboxes[cursor.bbox_idx : cursor.bbox_idx + n_bboxes] = [merged_bbox]
-        self.manager.update_char_dims(cursor.char, dims)
-        cursor.advance(n_chars=1, n_bboxes=1)
+        if state.n_chars > 1:
+            self.manager.update_char_grp_dims(cursor.char_grp(state.n_chars), dims)
+        else:
+            merged_bbox = get_merged_bbox(bbox_grp)
+            cursor.bboxes[cursor.bbox_idx : cursor.bbox_idx + n_bboxes] = [merged_bbox]
+            self.manager.update_char_dims(cursor.char, dims)
+        cursor.advance(n_chars=state.n_chars, n_bboxes=1)
+        state.n_chars = 1
         state.char_n_bboxes = 1
         state.concern = None
         self._scan_state(state)
@@ -392,14 +419,21 @@ class OcrValidationSession:
         max_n_bboxes = self._max_n_bboxes(state)
         state.char_n_bboxes = min(state.char_n_bboxes, max_n_bboxes)
         dims = get_dims_tuple(cursor.bbox_grp(state.char_n_bboxes))
+        text = cursor.sub.text_with_newline
+        following = cursor.char_idx + state.n_chars
         return CharDimsConcern(
             sub_idx=state.sub_idx,
             char_idx=cursor.char_idx,
             bbox_idx=cursor.bbox_idx,
             n_bboxes=state.char_n_bboxes,
             max_n_bboxes=max_n_bboxes,
-            char=cursor.char,
+            char=cursor.char_grp(state.n_chars),
             dims=dims,
+            can_add_char=(
+                state.char_n_bboxes == 1
+                and following < len(text)
+                and not text[following].isspace()
+            ),
         )
 
     def _gap_cursor(self, state: _SubtitleValidationState) -> GapCursor:
@@ -517,7 +551,11 @@ class OcrValidationSession:
                 return
             state.phase = "gaps"
             cursor = self._char_cursor(state)
-            state.gap_cursor = GapCursor(sub=cursor.sub, sub_idx=state.sub_idx)
+            state.gap_cursor = GapCursor(
+                sub=cursor.sub,
+                sub_idx=state.sub_idx,
+                pending_groups=cursor.group_sizes.copy(),
+            )
 
         if state.phase == "gaps":
             gap_concern = self._scan_gaps(state)
@@ -576,16 +614,6 @@ class OcrValidationSession:
             if prepared is None:
                 return None
             bbox_1, bbox_2 = prepared
-
-            if len(cursor.gap_chars) == 0:
-                char_grp = f"{cursor.char_1}{cursor.char_2}"
-                dims = get_dims_tuple(bbox_1)
-                ok_dims = self.manager.char_grp_dims_by_n.get(2, {}).get(
-                    char_grp, set()
-                )
-                if dims in ok_dims:
-                    cursor.char_1_idx += 1
-                    continue
 
             cursor.gap = bbox_2.x1 - bbox_1.x2
             if cursor.gap < 0:
@@ -775,21 +803,6 @@ class OcrValidationSession:
                 )
             return cursor.expected_space
         raise ValueError(f"Unrecognized tab gap action: {action}")
-
-    def _validated_n_bboxes(
-        self, state: _SubtitleValidationState, n_bboxes: int
-    ) -> int:
-        """Validate and clamp a bbox selection count.
-
-        Arguments:
-            state: subtitle validation state
-            n_bboxes: requested bbox count
-        Returns:
-            validated bbox count
-        """
-        if n_bboxes < 1:
-            return 1
-        return min(n_bboxes, self._max_n_bboxes(state))
 
     def _validate_sub_idx(self, sub_idx: int):
         """Validate a subtitle index.

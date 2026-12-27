@@ -6,6 +6,12 @@
           class="audit-row subtitle-row"{% if editing_blocked %} disabled{% endif %}
           aria-label="Subtitle {{ row.index }}">
   {{ subtitle_legend(row.index, row.start, row.end) }}
+  {% if row.index in image_paths %}
+    <img class="source-image"
+         src="{{ url_for('source_image', index=row.index) }}"
+         loading="lazy"
+         alt="Source image for subtitle {{ row.index }}">
+  {% endif %}
   {% if has_output %}
     {% set differences = row|audit_differences %}
     <form id="form-{{ row.key }}"
@@ -23,34 +29,35 @@
              name="version"
              value="{{ row.version }}">
       <dl lang="{{ row.language }}">
-        <dt>Original</dt><dd><pre id="original-diff-{{ row.key }}">{% for text, kind in differences[0] %}<span class="diff-{{ kind }}">{{ text }}</span>{% endfor %}</pre></dd>
-        <dt>
-          <label for="reviewed-{{ row.key }}">Proofread</label>
-        </dt>
-        <dd class="inline-proofread">
-          <pre id="proofread-diff-{{ row.key }}" aria-hidden="true">{% for text, kind in differences[1] %}<span class="diff-{{ kind }}">{{ text }}</span>{% endfor %}</pre>
-          <textarea id="reviewed-{{ row.key }}"
-                    name="reviewed"
-                    rows="1"
-                    maxlength="1000"
-                    required
-                    data-original="{{ row.original }}"
-                    title="Edit proofread subtitle"
-                    hx-post="{{ url_for('preview_row', key=row.key) }}"
-                    hx-trigger="change"
-                    hx-target="#proofread-diff-{{ row.key }}"
-                    hx-swap="outerHTML"
-                    hx-params="reviewed,csrf"
-                    hx-validate="false"
-                    hx-sync="this:replace">{{ row.reviewed }}</textarea>
-        </dd>
+        {% for field, label, value in [('original', 'Original', row.original), ('reviewed', 'Proofread', row.reviewed)] %}
+          <dt>
+            <label for="{{ field }}-{{ row.key }}">{{ label }}</label>
+          </dt>
+          <dd class="inline-proofread">
+            <pre id="{{ label|lower }}-diff-{{ row.key }}" aria-hidden="true">{% for text, kind in differences[loop.index0] %}<span class="diff-{{ kind }}">{{ text }}</span>{% endfor %}</pre>
+            <textarea id="{{ field }}-{{ row.key }}"
+                      name="{{ field }}"
+                      rows="1"
+                      maxlength="1000"
+                      required
+                      data-subtitle-text
+                      title="{{ 'Edit original subtitle in the source SRT' if field == 'original' else 'Edit proofread subtitle' }}"
+                      hx-post="{{ url_for('preview_row', key=row.key) }}"
+                      hx-trigger="change"
+                      hx-target="#proofread-diff-{{ row.key }}"
+                      hx-swap="outerHTML"
+                      hx-params="original,reviewed,csrf"
+                      hx-validate="false"
+                      hx-sync="this:replace">{{ value }}</textarea>
+          </dd>
+        {% endfor %}
         <dt data-revision-note{% if not row.changed %}
             hidden{% endif %}><label for="revision-note-{{ row.key }}">Note</label></dt>
         <dd data-revision-note{% if not row.changed %} hidden{% endif %}>
           <textarea id="revision-note-{{ row.key }}"
                     name="review_note"
                     rows="1"
-                    maxlength="1000"{% if row.changed %} required{% endif %}>{{ row.review_note }}</textarea>
+                    maxlength="1000">{{ row.review_note }}</textarea>
         </dd>
         <dt class="audit-notes">
           <label for="notes-{{ row.key }}">Audit note</label>
@@ -62,7 +69,7 @@
                     placeholder=" ">{{ row.notes }}</textarea>
         </dd>
       </dl>
-      {% if row.shared_indexes|length > 1 %}<p class="shared">Shared JSON decision: saving text or a revision note updates subtitles {{ row.shared_indexes|join(", ") }}.</p>{% endif %}
+      {% include "_shared.html" %}
       <footer class="subtitle-footer">
         <span data-proofreading-status="{% if row.changed %}changed{% else %}unchanged{% endif %}">
           <span>{{ icon("text-box-check-outline") }}Unchanged</span>

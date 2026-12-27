@@ -153,7 +153,7 @@ def test_validation_manager_writes_only_runtime_updates_to_data(tmp_path, monkey
     manager = ValidationManager(validation_data_dir_path=validation_data_dir_path)
 
     manager.update_char_dims("B", (30, 40))
-    manager._update_char_grp_dims("CD", (60, 20))
+    manager.update_char_grp_dims("CD", (60, 20))
     manager.update_pair_gaps(("B", "C"), (5, 6, 7, 8))
 
     assert (validation_data_dir_path / "char_dims_1.csv").read_text(

@@ -21,6 +21,7 @@ def build_review_edit(
     notes: str,
     finding: str,
     verified: bool,
+    original: str | None = None,
 ) -> AuditRow:
     """Validate a submitted edit and normalize its subtitle line endings.
 
@@ -31,17 +32,24 @@ def build_review_edit(
         notes: independent audit explanation
         finding: submitted audit verdict
         verified: submitted human verification mark
+        original: corrected source transcription, defaulting to the saved text
     Returns:
         draft row containing the validated form values
     Raises:
         ValueError: if the subtitle, explanation, or verdict is invalid
     """
+    if original is None:
+        original = current.original
+    original = original.replace("\r\n", "\n").replace("\r", "\n")
     reviewed = reviewed.replace("\r\n", "\n").replace("\r", "\n")
-    if not reviewed.strip() or len(reviewed) > 1000 or "\n\n" in reviewed:
-        raise ValueError(
-            "Subtitle text must contain 1–1000 characters and no blank lines"
-        )
-    if reviewed != current.original and not review_note.strip():
+    for text in (original, reviewed):
+        if not text.strip() or len(text) > 1000 or "\n\n" in text:
+            raise ValueError(
+                "Subtitle text must contain 1–1000 characters and no blank lines"
+            )
+    if reviewed == original:
+        review_note = ""
+    elif not review_note.strip():
         raise ValueError("A note is required for changed proofreading text")
     if len(review_note) > 1000:
         raise ValueError("Revision notes must not exceed 1000 characters")
@@ -54,6 +62,7 @@ def build_review_edit(
         raise ValueError("Choose an audit verdict before saving an audit note")
     return replace(
         current,
+        original=original,
         reviewed=reviewed,
         review_note=review_note,
         notes=notes,
@@ -75,11 +84,18 @@ def prepare_proofreading_edit(
         candidate subtitle rows and proofreading decisions
     """
     decisions = deepcopy(decisions)
-    decisions.edit(draft.index - 1, draft.reviewed, draft.review_note)
+    index = draft.index - 1
+    if draft.original != rows[index].original:
+        decisions.edit_original(
+            index, draft.original, draft.reviewed, draft.review_note
+        )
+    else:
+        decisions.edit(index, draft.reviewed, draft.review_note)
     texts, revision_notes = decisions.render()
     return [
         replace(
             row,
+            original=decisions.texts[row.index - 1],
             reviewed=texts[row.index - 1],
             review_note=revision_notes[row.index - 1],
             shared_indexes=decisions.shared_indexes(row.index - 1),

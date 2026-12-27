@@ -1,0 +1,6 @@
+<p class="shared"
+   id="shared-{{ row.key }}"{% if shared_oob|default(false) %} hx-swap-oob="outerHTML"{% endif %}{% if row.shared_indexes|length < 2 %} hidden{% endif %}>
+  {% if row.shared_indexes|length > 1 %}
+    Shared JSON decision. Editing proofread text or its note updates subtitles {{ row.shared_indexes|join(", ") }}. Editing Original affects only this occurrence.
+  {% endif %}
+</p>

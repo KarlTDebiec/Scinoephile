@@ -23,17 +23,40 @@
           {% if row.concern.char_pinyin %}<small>{{ row.concern.char_pinyin }}</small>{% endif %}
           {% if row.concern.char_yale %}<small>{{ row.concern.char_yale }}</small>{% endif %}
         </p>
-        <div>
-          <button type="submit"
-                  name="action"
-                  value="contract"
-                  {% if not row.concern.can_contract %}disabled{% endif %}>Subtract bounding box</button>
-          <button type="submit"
-                  name="action"
-                  value="expand"
-                  {% if not row.concern.can_expand %}disabled{% endif %}>Add bounding box</button>
+        <div class="selection-counts">
+          <div class="selection-count">
+            Characters
+            <button type="submit"
+                    name="action"
+                    value="remove-char"
+                    aria-label="Remove character"
+                    {% if row.concern.char|length == 1 %}disabled{% endif %}>−</button>
+            <span>{{ row.concern.char|length }}</span>
+            <button type="submit"
+                    name="action"
+                    value="add-char"
+                    aria-label="Add character"
+                    {% if not row.concern.can_add_char %}disabled{% endif %}>+</button>
+          </div>
+          <div class="selection-count">
+            Boxes
+            <button type="submit"
+                    name="action"
+                    value="contract"
+                    aria-label="Subtract bounding box"
+                    {% if not row.concern.can_contract %}disabled{% endif %}>−</button>
+            <span>{{ row.concern.n_bboxes }}</span>
+            <button type="submit"
+                    name="action"
+                    value="expand"
+                    aria-label="Add bounding box"
+                    {% if not row.concern.can_expand %}disabled{% endif %}>+</button>
+          </div>
         </div>
-        <button type="submit" name="action" value="accept">Accept</button>
+        <button type="submit" name="action" value="accept">
+          Accept
+          {% if row.concern.char|length > 1 %}{{ row.concern.char }}{% endif %}
+        </button>
       </div>
     {% else %}
       {% include "_spacing_scale.html" %}

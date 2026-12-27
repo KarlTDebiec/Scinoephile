@@ -209,6 +209,29 @@ def test_suggest_respects_known_narrow_hanzi(tmp_path: Path):
     assert manager.suggest_char_n_bboxes(CharCursor(sub=sub, sub_idx=0)) == 1
 
 
+def test_validate_groups_at_both_ends(
+    tmp_path: Path, monkeypatch: MonkeyPatch, caplog: LogCaptureFixture
+):
+    """Measure only the external gap between groups, including a final shared box.
+
+    Arguments:
+        tmp_path: isolated validation data
+        monkeypatch: deterministic box measurements
+        caplog: validation warnings
+    """
+    monkeypatch.setattr(
+        "scinoephile.image.ocr.validation.validation_manager.get_bboxes",
+        lambda img: [Bbox(0, 16, 0, 20), Bbox(24, 39, 0, 20)],
+    )
+    manager = _prepared_manager(tmp_path)
+    manager.update_char_grp_dims("ff", (16, 20))
+    manager.update_char_grp_dims("ffA", (16, 20))
+    manager.update_char_grp_dims("Br", (15, 20))
+    output = manager.validate(_series("ffABr"))
+    assert output.events[0].text == "ffA Br"
+    assert _warning_messages(caplog) == []
+
+
 def _prepared_manager(tmp_path: Path) -> ValidationManager:
     """Create a validation manager prepared for A/B gap tests.
 

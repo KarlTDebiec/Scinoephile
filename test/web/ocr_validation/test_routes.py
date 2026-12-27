@@ -188,6 +188,86 @@ def test_character_approval_advances_then_reuses_learned_dimensions(
     assert b'id="sub-2"' not in filtered.data
 
 
+def test_one_box_for_two_letters(tmp_path: Path, monkeypatch: MonkeyPatch):
+    """Preview a shared box and save only the group on explicit approval.
+
+    Arguments:
+        tmp_path: isolated subtitle and training data
+        monkeypatch: deterministic box detection
+    """
+    images_path = make_ocr_html_dir(tmp_path, text="ry C")
+    patch_ocr_validation_bboxes(monkeypatch, [Bbox(0, 42, 0, 44), Bbox(61, 92, 0, 44)])
+    session = _session(images_path, tmp_path)
+    session.manager.char_dims_by_n[1]["C"] = {(31, 44)}
+    client = create_app(session).test_client()
+    endpoint = "/subtitles/0/concern/char"
+    first = _form_values(client.get("/").data)
+    preview = client.post(endpoint, data={**first, "action": "add-char"}, headers=_HTMX)
+    assert preview.status_code == 200
+    assert b"<strong>ry</strong>" in preview.data
+    assert b'aria-label="Remove character"' in preview.data
+    assert session.subtitle_row(0).boxes == (Bbox(0, 42, 0, 44),)
+    assert session.manager.char_grp_dims_by_n == {}
+    stale = client.post(endpoint, data={**first, "action": "accept"}, headers=_HTMX)
+    assert stale.status_code == 409
+    values = _form_values(preview.data)
+    for action in ("add-char", "expand"):
+        response = client.post(endpoint, data={**values, "action": action})
+        assert response.status_code == 400
+    assert not (tmp_path / "validation/char_grp_dims.csv").exists()
+
+    accepted = client.post(endpoint, data={**values, "action": "accept"})
+    assert accepted.status_code == 303
+    assert (tmp_path / "validation/char_grp_dims.csv").read_text(encoding="utf-8") == (
+        "ry,42,44\n"
+    )
+    assert "r" not in session.manager.char_dims_by_n[1]
+    assert session.subtitle_row(0).status == "spacing"
+    reopened = OcrValidationSession.from_dir_path(
+        images_path, validation_data_dir_path=tmp_path / "validation"
+    )
+    assert reopened.manager.char_grp_dims_by_n[2]["ry"] == {(42, 44)}
+    reopened.manager.char_dims_by_n[1]["C"] = {(31, 44)}
+    reopened.manager.char_pair_gaps = {}
+    assert reopened.subtitle_row(0).concern == session.subtitle_row(0).concern
+
+
+@mark.parametrize(("left", "right"), [("ry", "a"), ("y", "ab"), ("rry", "ab")])
+def test_spacing_labels_show_complete_boxes(
+    tmp_path: Path, monkeypatch: MonkeyPatch, left: str, right: str
+):
+    """Label grouped boxes and train only the characters facing the gap.
+
+    Arguments:
+        tmp_path: isolated subtitle and training data
+        monkeypatch: deterministic box measurements
+        left: text in the first box
+        right: text in the second box
+    """
+    images_path = make_ocr_html_dir(tmp_path, text=f"{left} {right}")
+    patch_ocr_validation_bboxes(monkeypatch, [Bbox(0, 42, 0, 44), Bbox(60, 90, 0, 32)])
+    session = _session(images_path, tmp_path)
+    for label, dims in ((left, (42, 44)), (right, (30, 32))):
+        if len(label) == 1:
+            session.manager.char_dims_by_n[1][label] = {dims}
+        else:
+            session.manager.update_char_grp_dims(label, dims)
+    client = create_app(session).test_client()
+    page = client.get("/?status=spacing")
+    html = page.get_data(as_text=True)
+    assert f'class="number-line-start" aria-hidden="true">{left}</span>' in html
+    assert f'class="number-line-end" aria-hidden="true">{right}</span>' in html
+    assert f'alt="Gap of 18 pixels between “{left}” and “{right}”"' in html
+    response = client.post(
+        "/subtitles/0/concern/gap?status=spacing",
+        data={**_form_values(page.data), "action": "space"},
+        headers=_HTMX,
+    )
+    assert response.status_code == 200
+    assert session.manager.char_pair_gaps == {("y", "a"): (8, 18, 90, 200)}
+    assert load_html_entries(images_path)[0].text == f"{left} {right}"
+
+
 def test_character_selection_survives_paging_and_rejects_stale_approval(
     tmp_path: Path, monkeypatch: MonkeyPatch
 ):

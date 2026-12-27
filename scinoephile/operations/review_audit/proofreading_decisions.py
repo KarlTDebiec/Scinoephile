@@ -78,6 +78,52 @@ class ProofreadingDecisions:
             data.update(answer=answer, verified=False, few_shot=False)
             self.cases[case_index] = self.case_cls.model_validate(data)
 
+    def edit_original(self, index: int, text: str, reviewed: str, note: str):
+        """Rebuild the query for one corrected occurrence of a source block.
+
+        Arguments:
+            index: zero-based source subtitle index
+            text: corrected transcription
+            reviewed: independently edited proofreading text
+            note: explanation of any remaining difference
+        Raises:
+            ValueError: if identical source blocks would have conflicting answers
+        """
+        first, last = next(
+            bounds for bounds in self.block_ranges if bounds[0] <= index < bounds[1]
+        )
+        previous = self.texts[first:last]
+        location = self._get_case_location(index)
+        texts, notes = self.render()
+        texts[index], notes[index] = reviewed, note
+        updated = (*self.texts[:index], text, *self.texts[index + 1 :])
+        query = updated[first:last]
+        revisions = [
+            {"index": i - first + 1, "text": texts[i], "note": notes[i].strip()}
+            for i in range(first, last)
+            if texts[i] != updated[i]
+        ]
+        for start in self._block_starts[query]:
+            if (
+                texts[start : start + len(query)] != texts[first:last]
+                or notes[start : start + len(query)] != notes[first:last]
+            ):
+                raise ValueError(
+                    "This correction would link two identical source blocks with "
+                    "different proofreading. Match their text and notes first."
+                )
+        self.texts = updated
+        self._block_starts[previous].remove(first)
+        self._block_starts[query].append(first)
+        self._block_starts[query].sort()
+        data = self._build_unchanged_case(first, last).model_dump(mode="json")
+        data["answer"] = {"revisions": revisions}
+        case = self.case_cls.model_validate(data)
+        if location is not None and not self._block_starts[previous]:
+            self.cases.pop(location[0])
+        self.cases.append(case)
+        self._index_cases()
+
     def normalize_srt_revisions(self):
         """Normalize active native revisions and check that each fits in SRT.
 

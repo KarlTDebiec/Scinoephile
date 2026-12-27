@@ -227,30 +227,30 @@ class ValidationManager:
         """
         sub.bboxes = get_bboxes(sub.img)
 
-        char_messages = self._validate_chars(sub, sub_idx)
+        chars = CharCursor(sub=sub, sub_idx=sub_idx)
+        char_messages = self._validate_chars(chars)
         if len(char_messages) > 0:
             return char_messages
 
         original_text = sub.text
-        gap_messages = self._validate_gaps(sub, sub_idx)
+        gaps = GapCursor(sub=sub, sub_idx=sub_idx, pending_groups=chars.group_sizes)
+        gap_messages = self._validate_gaps(gaps)
         if len(gap_messages) > 0:
             sub.text = original_text
 
         return char_messages + gap_messages
 
-    def _validate_chars(self, sub: ImageSubtitle, sub_idx: int) -> list[str]:
+    def _validate_chars(self, cursor: CharCursor) -> list[str]:
         """Merge bboxes per character and collect validation messages.
 
         Arguments:
-            sub: subtitle to validate
-            sub_idx: subtitle index for logging
+            cursor: character positions and matched groups for this subtitle
         Returns:
             validation messages
         """
         messages = []
 
-        cursor = CharCursor(sub=sub, sub_idx=sub_idx)
-        while cursor.char_idx < len(sub.text_with_newline):
+        while cursor.char_idx < len(cursor.sub.text_with_newline):
             # No validation to perform for whitespace
             if cursor.char in WHITESPACE_CHARS or cursor.char == "\n":
                 cursor.advance(n_chars=1, n_bboxes=0)
@@ -295,13 +295,14 @@ class ValidationManager:
         Returns:
             whether a match was found
         """
-        for n_chars in self.char_grp_dims_by_n.keys():
+        dims = get_dims_tuple(cursor.bboxes[cursor.bbox_idx])
+        fuzzy_match = None
+        for n_chars in sorted(self.char_grp_dims_by_n, reverse=True):
             if cursor.char_idx + n_chars > len(cursor.sub.text_with_newline):
                 continue
             char_grp = cursor.char_grp(n_chars)
             if any(c in WHITESPACE_CHARS for c in char_grp) or "\n" in char_grp:
                 continue
-            dims = get_dims_tuple(cursor.bboxes[cursor.bbox_idx])
             ok_dims = self.char_grp_dims_by_n[n_chars].get(char_grp, set())
 
             # Exact match
@@ -309,13 +310,16 @@ class ValidationManager:
                 cursor.advance(n_chars=n_chars, n_bboxes=1)
                 return True
 
-            # Fuzzy match
-            for ok_dim in ok_dims:
-                if are_dims_within_tolerance(dims, ok_dim):
-                    self._update_char_grp_dims(char_grp, dims)
-                    cursor.advance(n_chars=n_chars, n_bboxes=1)
-                    return True
-        return False
+            # Prefer exact matches to a similar shape for a prefix
+            if fuzzy_match is None and any(
+                are_dims_within_tolerance(dims, ok_dim) for ok_dim in ok_dims
+            ):
+                fuzzy_match = char_grp
+        if fuzzy_match is None:
+            return False
+        self.update_char_grp_dims(fuzzy_match, dims)
+        cursor.advance(n_chars=len(fuzzy_match), n_bboxes=1)
+        return True
 
     def match_char_dims(self, cursor: CharCursor) -> bool:
         """Match each box and internal gap against approved character dimensions.
@@ -405,21 +409,17 @@ class ValidationManager:
                 best_distance = distance
         return best_count
 
-    def _validate_gaps(  # noqa: PLR0912, PLR0915
-        self, sub: ImageSubtitle, sub_idx: int
-    ) -> list[str]:
+    def _validate_gaps(self, cursor: GapCursor) -> list[str]:  # noqa: PLR0912, PLR0915
         """Validate gaps between bboxes and collect validation messages.
 
         Arguments:
-            sub: subtitle to validate
-            sub_idx: subtitle index for logging
+            cursor: adjacent boxes and the groups found by the character scan
         Returns:
             validation messages
         """
         messages = []
 
-        cursor = GapCursor(sub=sub, sub_idx=sub_idx)
-        while cursor.char_1_idx < len(sub.text_with_newline) - 1:
+        while cursor.char_1_idx < len(cursor.sub.text_with_newline) - 1:
             prepared = cursor.prepare_gap()
             if prepared is None:
                 if cursor.bbox_1_idx >= len(cursor.bboxes) and cursor.char_1:
@@ -434,20 +434,6 @@ class ValidationManager:
                     )
                 break
             bbox_1, bbox_2 = prepared
-
-            # If char 1 and char 2 and bbox_1 are all together, obviously adjacent
-            if len(cursor.gap_chars) == 0:
-                char_grp = f"{cursor.char_1}{cursor.char_2}"
-                dims = get_dims_tuple(bbox_1)
-                ok_dims = self.char_grp_dims_by_n.get(2, {}).get(char_grp, set())
-                if dims in ok_dims:
-                    logger.debug(
-                        f"|{cursor.char_1_idx}|{cursor.char_2_idx}|"
-                        f"{cursor.bbox_1_idx}| -> |"
-                        f"{cursor.char_1}|{cursor.char_2}|group|"
-                    )
-                    cursor.char_1_idx += 1
-                    continue
 
             # get gap
             cursor.gap = bbox_2.x1 - bbox_1.x2
@@ -595,13 +581,17 @@ class ValidationManager:
             output_char_dims.setdefault(char, set()).add(dims)
         save_char_dims(output_char_dims, self._char_dims_path(n))
 
-    def _update_char_grp_dims(self, group: str, dims: tuple[int, ...]):
-        """Update char group dims and save.
+    def update_char_grp_dims(self, group: str, dims: tuple[int, ...]):
+        """Save the dimensions of a single box shared by adjacent characters.
 
         Arguments:
-            group: Group of characters
-            dims: Dimensions including width and height
+            group: adjacent characters sharing the box
+            dims: width and height of the box
+        Raises:
+            ValueError: if the selection is not one box and multiple adjacent characters
         """
+        if len(group) < 2 or any(char.isspace() for char in group) or len(dims) != 2:
+            raise ValueError("Select one box and at least two adjacent characters.")
         n = len(group)
         dims_set = self.char_grp_dims_by_n.setdefault(n, {}).setdefault(group, set())
         if dims in dims_set:

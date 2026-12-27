@@ -104,24 +104,30 @@ def lock_review_files(lock_path: Path) -> Generator[None]:
         yield
 
 
-def render_review_srt(source: Series, rows: list[AuditRow]) -> str:
+def render_review_srt(
+    source: Series, rows: list[AuditRow], *, original: bool = False
+) -> str:
     """Render edited subtitles as SRT and check that text and timing survive.
 
     Arguments:
         source: original subtitles
         rows: edited subtitles in source order
+        original: render the corrected source transcription
     Returns:
         SRT text with the edited subtitles
     Raises:
         InvalidReviewSubtitleError: if writing SRT would change text or timing
     """
     output = deepcopy(source)
-    for subtitle, row in zip(output, rows, strict=True):
-        subtitle.text = row.reviewed.replace("\n", "\\N")
+    texts = [row.reviewed for row in rows]
+    if original:
+        texts = [row.original for row in rows]
+    for subtitle, text in zip(output, texts, strict=True):
+        subtitle.text = text.replace("\n", "\\N")
     content = output.to_string("srt")
     reloaded = Series.from_string(content, format_="srt")
     if [(s.start, s.end, s.text_with_newline) for s in reloaded] != [
-        (row.start, row.end, row.reviewed) for row in rows
+        (row.start, row.end, text) for row, text in zip(rows, texts, strict=True)
     ]:
         raise InvalidReviewSubtitleError(
             "Subtitle text cannot be saved unchanged in SRT. "

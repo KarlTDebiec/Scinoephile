@@ -1,8 +1,12 @@
 {% from "_number_line.html" import number_line %}
 {% set concern = row.concern %}
-<div class="spacing-scale">
-  {{ number_line(concern.scale_image, "Gap of " ~ concern.gap ~ " pixels between “" ~ concern.char_1 ~ "” and “" ~ concern.char_2 ~ "”", "spacing-key-" ~ row.sub_idx, reading=concern.gap, characters=(concern.char_1, concern.char_2)) }}
+{% set left, right = row.spacing_labels %}
+{# djlint:off H021 #}
+<div class="spacing-scale"
+     style="--label-length: {{ [left|length, right|length]|max }}">
+  {{ number_line(concern.scale_image, "Gap of " ~ concern.gap ~ " pixels between “" ~ left ~ "” and “" ~ right ~ "”", "spacing-key-" ~ row.sub_idx, reading=concern.gap, characters=row.spacing_labels) }}
 </div>
+{# djlint:on #}
 <ul class="spacing-key" id="spacing-key-{{ row.sub_idx }}">
   {% for kind, label, lower, upper in concern.scale_bands %}
     {% set light, dark = concern.scale_colors[kind] %}

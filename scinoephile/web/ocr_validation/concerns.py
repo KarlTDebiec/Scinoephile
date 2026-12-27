@@ -65,9 +65,11 @@ class CharDimsConcern:
     max_n_bboxes: int
     """Maximum number of bboxes available for selection."""
     char: str
-    """Character being validated."""
+    """Selected character or group of characters that share a box."""
     dims: tuple[int, ...]
     """Dimensions of the selected bbox group."""
+    can_add_char: bool
+    """Whether the next character can share the selected box."""
     kind: ConcernKind = field(default=ConcernKind.CHAR_DIMS, init=False)
     """Concern kind."""
 
@@ -79,16 +81,20 @@ class CharDimsConcern:
     @property
     def can_expand(self) -> bool:
         """Whether the current bbox selection can be expanded."""
-        return self.n_bboxes < self.max_n_bboxes
+        return len(self.char) == 1 and self.n_bboxes < self.max_n_bboxes
 
     @property
     def char_pinyin(self) -> str:
         """Pinyin for the character being validated."""
+        if len(self.char) > 1:
+            return ""
         return get_cmn_char_romanized(self.char)
 
     @property
     def char_yale(self) -> str:
         """Cantonese Yale for the character being validated."""
+        if len(self.char) > 1:
+            return ""
         return get_yue_char_romanized(self.char)
 
 
@@ -227,6 +233,8 @@ class SubtitleRowView:
     """Detected subtitle letter spacing in pixels."""
     known_char_dims: tuple[tuple[int, ...], ...] = ()
     """Stored configurations for the current character and box count."""
+    spacing_labels: tuple[str, str] | None = None
+    """Full text of each box bordering the gap, including joined characters."""
 
     @property
     def character_size_maps(self) -> tuple[CharacterSizeMap, ...]:
