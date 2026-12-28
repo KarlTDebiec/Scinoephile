@@ -85,16 +85,12 @@ class CharDimsConcern:
 
     @property
     def char_pinyin(self) -> str:
-        """Pinyin for the character being validated."""
-        if len(self.char) > 1:
-            return ""
+        """Pinyin for the selected character or group."""
         return get_cmn_char_romanized(self.char)
 
     @property
     def char_yale(self) -> str:
-        """Cantonese Yale for the character being validated."""
-        if len(self.char) > 1:
-            return ""
+        """Cantonese Yale for the selected character or group."""
         return get_yue_char_romanized(self.char)
 
 

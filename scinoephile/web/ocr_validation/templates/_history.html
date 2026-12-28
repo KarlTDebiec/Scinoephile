@@ -1,0 +1,22 @@
+{% from 'shared/_controls.html' import editor_icon %}
+{% set history_url = url_for('history', status=status, q=query, through=through) %}
+<form id="ocr-history"
+      method="post"
+      action="{{ history_url }}"
+      hx-post="{{ history_url }}"
+      hx-target="#workspace"
+      hx-swap="outerHTML"
+      hx-include="#loaded-through"
+      hx-sync="#workspace:drop"
+      {% if oob|default(false) %}hx-swap-oob="outerHTML"{% endif %}>
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="history_version" value="{{ history.history_version }}">
+  {% for action, number in [('undo', history.undo_number), ('redo', history.redo_number)] %}
+    <button type="submit"
+            name="action"
+            value="{{ action }}"
+            aria-label="{{ action|capitalize }}"
+            title="{{ action|capitalize }}{% if number %} edit to subtitle {{ number }}{% endif %}"
+            {% if not number %}disabled{% endif %}>{{ editor_icon(action, 24) }}</button>
+  {% endfor %}
+</form>

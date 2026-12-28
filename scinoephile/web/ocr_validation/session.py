@@ -4,7 +4,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections import deque
+from collections.abc import Generator
+from contextlib import contextmanager
+from copy import deepcopy
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Self
 
@@ -24,6 +28,7 @@ from scinoephile.image.ocr.validation.char_pair_gaps import (
     get_default_char_pair_cutoffs,
 )
 from scinoephile.image.ocr.validation.gap_cursor import GapCursor
+from scinoephile.image.ocr.validation.validation_manager import TrainingChanges
 from scinoephile.image.subtitles import ImageSeries
 
 from .concerns import (
@@ -34,7 +39,12 @@ from .concerns import (
     OcrConcern,
     SubtitleRowView,
 )
-from .html_index import HtmlSubtitleEntry, load_html_entries, update_html_entry_text
+from .html_index import (
+    HtmlSubtitleEntry,
+    load_html_entries,
+    update_html_entry_text,
+    write_html_entries,
+)
 
 __all__ = ["OcrValidationSession"]
 
@@ -60,6 +70,30 @@ class _SubtitleValidationState:
     """Number of adjacent characters selected for one box."""
     concern: OcrConcern | None = None
     """Current validation concern."""
+
+
+@dataclass
+class _RowSnapshot:
+    """One row's progress, without copying its source image."""
+
+    entry: HtmlSubtitleEntry
+    """Saved text and timing."""
+    boxes: list[Bbox]
+    """Box grouping at this point in validation."""
+    state: _SubtitleValidationState
+    """Cursors and selected characters at this point in validation."""
+
+
+@dataclass
+class _Edit:
+    """A saved action and the automatic changes it caused."""
+
+    sub_idx: int
+    """Subtitle on which the user acted."""
+    training: TrainingChanges
+    """Learned dimensions and spacing rules."""
+    rows: dict[int, _RowSnapshot] = field(default_factory=dict)
+    """Original state of each touched row."""
 
 
 class OcrValidationSession:
@@ -110,11 +144,56 @@ class OcrValidationSession:
         self._detected_bboxes: dict[int, list[Bbox]] = {}
         self._states: dict[int, _SubtitleValidationState] = {}
         self._checked_training_revision = self.manager.training_revision
+        self._undo: deque[_Edit] = deque(maxlen=100)
+        self._redo: list[_Edit] = []
+        self._recording: _Edit | None = None
+        self.history_version = 0
+
+    @property
+    def redo_number(self) -> int | None:
+        """One-based subtitle number of the next redo, if available."""
+        if self._redo:
+            return self._redo[-1].sub_idx + 1
+        return None
+
+    @property
+    def undo_number(self) -> int | None:
+        """One-based subtitle number of the next undo, if available."""
+        if self._undo:
+            return self._undo[-1].sub_idx + 1
+        return None
 
     def prepare(self):
         """Scan subtitles and save the initial output before serving the editor."""
-        self.refresh_concerns()
-        self._save_outfile()
+        with self.manager.lock:
+            self.refresh_concerns()
+            self._save_outfile()
+
+    @contextmanager
+    def record_edit(self, sub_idx: int) -> Generator[None]:
+        """Keep the saved edit and all dependent rescans in one undo step.
+
+        Arguments:
+            sub_idx: subtitle receiving the action
+        Yields:
+            control to the validation action
+        """
+        with self.manager.record_training() as training:
+            edit = _Edit(sub_idx, training)
+            self._recording = edit
+            try:
+                self._remember_row(sub_idx)
+                yield
+            finally:
+                self._recording = None
+        if (
+            training.dimensions
+            or training.gaps
+            or self.entries[sub_idx] != edit.rows[sub_idx].entry
+        ):
+            self._undo.append(edit)
+            self._redo.clear()
+            self.history_version += 1
 
     def refresh_concerns(self) -> set[int]:
         """Recheck rows affected by training while retaining unchanged selections.
@@ -139,12 +218,14 @@ class OcrValidationSession:
                 previous_boxes = sub.bboxes
                 if not characters.isdisjoint(sub.text_with_newline):
                     # A new shape can change how earlier boxes are grouped
+                    self._remember_row(sub_idx)
                     del self._states[sub_idx]
                     state = self._state(sub_idx)
                 elif (
                     isinstance(previous, GapConcern)
                     and (previous.char_1, previous.char_2) in pairs
                 ):
+                    self._remember_row(sub_idx)
                     self._scan_state(state)
                 else:
                     continue
@@ -237,6 +318,49 @@ class OcrValidationSession:
 
         self._replace_gap_text(cursor, expected_gap_chars, reset_state=True)
         return self.subtitle_row(sub_idx)
+
+    def restore_edit(self, *, action: str) -> int:
+        """Exchange the current rows and rules with an undo or redo entry.
+
+        Arguments:
+            action: undo or redo
+        Raises:
+            ValueError: if the requested action is unavailable
+        Returns:
+            one-based number of the restored subtitle
+        """
+        if action == "undo" and self._undo:
+            edit = self._undo[-1]
+        elif action == "redo" and self._redo:
+            edit = self._redo[-1]
+        else:
+            raise ValueError("No matching validation edit is available.")
+
+        # Restore the actual cursors. Rescanning here could relearn the undone rule.
+        self.manager.restore_training(edit.training, undo=action == "undo")
+        self._checked_training_revision = self.manager.training_revision
+        text_changed = False
+        for index, saved in edit.rows.items():
+            sub = self.series.events[index]
+            current = self.entries[index]
+            edit.rows[index] = _RowSnapshot(
+                current, sub.bboxes or [], self._states[index]
+            )
+            self._states[index] = saved.state
+            sub.bboxes = saved.boxes
+            if current != saved.entry:
+                self.entries[index] = saved.entry
+                sub.text = saved.entry.text
+                text_changed = True
+        if text_changed:
+            write_html_entries(self.dir_path, self.entries)
+            self._save_outfile()
+        if action == "undo":
+            self._redo.append(self._undo.pop())
+        else:
+            self._undo.append(self._redo.pop())
+        self.history_version += 1
+        return edit.sub_idx + 1
 
     def source_image(self, sub_idx: int) -> Image.Image:
         """Get the original subtitle image for an editor preview.
@@ -537,6 +661,22 @@ class OcrValidationSession:
         available = len(cursor.bboxes) - cursor.bbox_idx
         configured = max(self.manager.char_dims_by_n.keys(), default=1)
         return max(1, min(available, configured))
+
+    def _remember_row(self, sub_idx: int):
+        """Save each affected row once, retaining the original image reference.
+
+        Arguments:
+            sub_idx: row about to change
+        """
+        edit = self._recording
+        if edit is None or sub_idx in edit.rows:
+            return
+        sub = self.series.events[sub_idx]
+        edit.rows[sub_idx] = _RowSnapshot(
+            self.entries[sub_idx],
+            (sub.bboxes or []).copy(),
+            deepcopy(self._states[sub_idx], {id(sub): sub}),
+        )
 
     def _scan_state(self, state: _SubtitleValidationState):
         """Scan a subtitle until the next unresolved concern.

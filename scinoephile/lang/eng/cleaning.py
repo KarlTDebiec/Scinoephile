@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import re
 
-from scinoephile.core.text import normalize_text
+from scinoephile.core.text import normalize_srt_italics, normalize_text
 
 __all__ = ["get_eng_text_cleaned"]
 
@@ -47,15 +47,12 @@ def get_eng_text_cleaned(text: str) -> str | None:
     lines = [line for line in lines if line.strip()]
     cleaned = line_sep.join(lines)
 
-    # Replace brackets to avoid problems saving and reloading
+    # Preserve italic markup before escaping literal angle brackets for SRT
+    cleaned = normalize_srt_italics(cleaned)
     cleaned = cleaned.replace("<", "〈").replace(">", "〉")
 
-    # Remove whitespace around <i> and <\i>
-    cleaned = re.sub(r"[^\S]*{\\i1}[^\S]*", r"{\\i1}", cleaned)
-    cleaned = re.sub(r"[^\S]*{\\i0}[^\S]*", r"{\\i0}", cleaned)
-
-    # Collapse adjacent <\i><i>
-    cleaned = re.sub(r"\{\\i0\}[ \t]*\{\\i1\}", "", cleaned)
+    # Merge adjacent italic spans without joining separate words
+    cleaned = re.sub(r"\{\\i0\}([ \t]*)\{\\i1\}", r"\1", cleaned)
 
     # Check if any substantive text remains
     if not cleaned:

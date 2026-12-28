@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Generator
+from contextlib import contextmanager
 from hashlib import sha256
 from io import BytesIO
 from typing import TYPE_CHECKING
@@ -36,36 +38,53 @@ def register_routes(app: FlaskApp, session: OcrValidationSession):
     app.register_error_handler(IndexError, _handle_index_error)
     app.register_error_handler(ValueError, _handle_value_error)
 
+    @contextmanager
+    def locked_session() -> Generator[None]:
+        """Serialize edits and scans across editors sharing training data.
+
+        Yields:
+            control to one view that accesses the mutable validation state
+        """
+        with session.manager.lock:
+            yield
+
     @app.get("/")
+    @locked_session()
     def index() -> str:
         """Render a filtered page of subtitles.
 
         Returns:
             complete document or workspace fragment
         """
-        template, append = get_editor_page_template(request.headers)
-        if not append:
-            session.refresh_concerns()
-        status, query, after, through = _filters()
-        matching, counts, validated = get_filtered_blocks(session, status, query)
-        blocks, last_block, has_more = get_block_page(
-            matching, after=after, through=through, append=append
-        )
-        return flask.render_template(
-            template,
-            blocks=blocks,
-            counts=counts,
-            filter_options=_FILTER_CHOICES,
-            font_size_px=session.text_font_size_px,
-            font_size_key=sha256(str(session.dir_path).encode()).hexdigest(),
-            has_more=has_more,
-            matched=counts[status],
-            query=query,
-            status=status,
-            subtitle_row=session.subtitle_row,
-            through=last_block,
-            total=len(session.entries),
-            validated=validated,
+        return _render_workspace(session)
+
+    @app.post("/history")
+    @locked_session()
+    def history() -> str | FlaskResponse | tuple[str, int, dict[str, str]]:
+        """Undo or redo the latest edit while preserving the current filters.
+
+        Returns:
+            refreshed workspace, native redirect, or stale history warning
+        """
+        if request.form.get("history_version", type=int) != session.history_version:
+            return (
+                "Validation history changed. Refresh before trying again.",
+                409,
+                {"HX-Retarget": "#messages", "HX-Reswap": "innerHTML"},
+            )
+        number = session.restore_edit(action=request.form["action"])
+        if is_htmx_request(request.headers):
+            return _render_workspace(session, restored=number)
+        status, query, _, through = _filters()
+        return flask.redirect(
+            flask.url_for(
+                "index",
+                status=status,
+                q=query,
+                through=through,
+                _anchor=f"sub-{number}",
+            ),
+            code=303,
         )
 
     @app.get("/subtitles/<int:sub_idx>/image.png")
@@ -85,6 +104,7 @@ def register_routes(app: FlaskApp, session: OcrValidationSession):
     @app.post("/subtitles/<int:sub_idx>/text", defaults={"operation": "text"})
     @app.post("/subtitles/<int:sub_idx>/concern/char", defaults={"operation": "char"})
     @app.post("/subtitles/<int:sub_idx>/concern/gap", defaults={"operation": "gap"})
+    @locked_session()
     def update_subtitle(
         sub_idx: int, operation: str
     ) -> str | FlaskResponse | tuple[str, int] | tuple[str, int, dict[str, str]]:
@@ -119,21 +139,23 @@ def register_routes(app: FlaskApp, session: OcrValidationSession):
                 )
             return message, 409
 
-        if operation == "text":
-            text = request.form["text"].replace("\r\n", "\n").replace("\r", "\n")
-            row = session.update_text(sub_idx, text.replace("\n", "\\N"))
-        elif operation == "char":
-            if not isinstance(current.concern, CharDimsConcern):
-                raise ValueError("This subtitle has no character box concern.")
-            row = session.resolve_char_concern(
-                sub_idx,
-                action=request.form["action"],
-                n_bboxes=current.concern.n_bboxes,
-            )
-        else:
-            row = session.resolve_gap_concern(sub_idx, action=request.form["action"])
-
-        affected.update(session.refresh_concerns())
+        with session.record_edit(sub_idx):
+            if operation == "text":
+                text = request.form["text"].replace("\r\n", "\n").replace("\r", "\n")
+                row = session.update_text(sub_idx, text.replace("\n", "\\N"))
+            elif operation == "char":
+                if not isinstance(current.concern, CharDimsConcern):
+                    raise ValueError("This subtitle has no character box concern.")
+                row = session.resolve_char_concern(
+                    sub_idx,
+                    action=request.form["action"],
+                    n_bboxes=current.concern.n_bboxes,
+                )
+            else:
+                row = session.resolve_gap_concern(
+                    sub_idx, action=request.form["action"]
+                )
+            affected.update(session.refresh_concerns())
         if sub_idx in affected:
             row = session.subtitle_row(sub_idx)
         return _render_update(session, row, loaded_rows, affected)
@@ -275,6 +297,7 @@ def _render_update(
         message = "The concern changed. Review the updated subtitle."
     fragments = flask.render_template(
         "_updated.html",
+        history=session,
         row=row,
         blocks=[item for item in blocks if item.number in affected_blocks],
         related_rows=[
@@ -304,3 +327,47 @@ def _render_update(
     if stale:
         return flask.make_response(fragments, 409)
     return fragments
+
+
+def _render_workspace(
+    session: OcrValidationSession, *, restored: int | None = None
+) -> str:
+    """Render the current view including the available history actions.
+
+    Arguments:
+        session: current validation session
+        restored: one-based subtitle number to reveal after undo or redo
+    Returns:
+        complete page, workspace, or appended rows
+    """
+    template, append = get_editor_page_template(request.headers)
+    if not append:
+        session.refresh_concerns()
+    status, query, after, through = _filters()
+    matching, counts, validated = get_filtered_blocks(session, status, query)
+    if restored is not None:
+        for block in matching:
+            if restored - 1 in block.rows:
+                through = max(through or 0, block.number)
+                break
+    blocks, last_block, has_more = get_block_page(
+        matching, after=after, through=through, append=append
+    )
+    return flask.render_template(
+        template,
+        blocks=blocks,
+        counts=counts,
+        filter_options=_FILTER_CHOICES,
+        font_size_px=session.text_font_size_px,
+        font_size_key=sha256(str(session.dir_path).encode()).hexdigest(),
+        history=session,
+        restored=restored,
+        has_more=has_more,
+        matched=counts[status],
+        query=query,
+        status=status,
+        subtitle_row=session.subtitle_row,
+        through=last_block,
+        total=len(session.entries),
+        validated=validated,
+    )

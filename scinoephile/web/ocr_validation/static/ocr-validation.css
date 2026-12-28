@@ -1,6 +1,10 @@
+/* Let the title scroll away while the controls stay within reach. */
+#workspace > h1 { font-size: 1.25rem; }
+#workspace > header { top: 0; box-shadow: none; }
+
 /* Validation status and empty results */
 #messages:empty { display: none; }
-#workspace:not(:has(.subtitle-block)) .ocr-operations { display: none; }
+#workspace:not(:has(.subtitle-block, #ocr-history button:enabled)) .ocr-operations { display: none; }
 .ocr-rows:has(.subtitle-block, #load-more[hx-get]) > .empty { display: none; }
 
 .ocr-row-status {
@@ -10,6 +14,22 @@
   &.error { color: var(--error); }
 }
 
+/* Match the shared toolbar's square icon buttons and field height. */
+#ocr-history {
+  display: flex;
+  gap: .5rem;
+
+  & button {
+    display: inline-grid;
+    place-items: center;
+    width: 2.5rem;
+    height: 2.5rem;
+    padding: .25rem;
+
+    &:disabled { opacity: .4; cursor: default; }
+  }
+}
+
 /* Editable subtitle appearance controls */
 .ocr-appearance:not([hidden]) {
   display: flex;
@@ -17,7 +37,7 @@
   gap: .5rem 1rem;
 
   & label { display: inline-flex; align-items: center; gap: .4rem; }
-  & input { width: 4.5rem; }
+  & input { width: 4.5rem; height: 2.5rem; }
 }
 
 /* Source image and box outlines at the same scale */

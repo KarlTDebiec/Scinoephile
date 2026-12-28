@@ -209,6 +209,40 @@ def test_character_approval_advances_then_reuses_learned_dimensions(
     assert b'id="sub-2"' not in filtered.data
 
 
+def test_one_box_for_two_hanzi(tmp_path: Path, monkeypatch: MonkeyPatch):
+    """Show pinyin and Cantonese Yale as the selected character group changes.
+
+    Arguments:
+        tmp_path: isolated subtitle and training data
+        monkeypatch: deterministic box detection
+    """
+    images_path = make_ocr_html_dir(tmp_path, text="既然")
+    patch_ocr_validation_bboxes(monkeypatch, [Bbox(0, 82, 0, 44)])
+    client = create_app(_session(images_path, tmp_path)).test_client()
+    endpoint = "/subtitles/0/concern/char"
+    page = client.get("/")
+    assert "<strong>既</strong>" in page.text
+    assert "<small>jì</small>" in page.text
+    assert "<small>gei</small>" in page.text
+
+    preview = client.post(
+        endpoint, data={**_form_values(page.data), "action": "add-char"}, headers=_HTMX
+    )
+    assert preview.status_code == 200
+    assert "<strong>既然</strong>" in preview.text
+    assert "<small>jì rán</small>" in preview.text
+    assert "<small>geiyìhn</small>" in preview.text
+
+    restored = client.post(
+        endpoint,
+        data={**_form_values(preview.data), "action": "remove-char"},
+        headers=_HTMX,
+    )
+    assert restored.status_code == 200
+    assert "<small>jì</small>" in restored.text
+    assert "<small>gei</small>" in restored.text
+
+
 def test_one_box_for_two_letters(tmp_path: Path, monkeypatch: MonkeyPatch):
     """Preview a shared box and save only the group on explicit approval.
 
@@ -226,6 +260,7 @@ def test_one_box_for_two_letters(tmp_path: Path, monkeypatch: MonkeyPatch):
     preview = client.post(endpoint, data={**first, "action": "add-char"}, headers=_HTMX)
     assert preview.status_code == 200
     assert b"<strong>ry</strong>" in preview.data
+    assert b"<small>" not in preview.data
     assert b'aria-label="Remove character"' in preview.data
     assert session.subtitle_row(0).boxes == (Bbox(0, 42, 0, 44),)
     assert session.manager.char_grp_dims_by_n == {}
@@ -794,6 +829,136 @@ def test_text_edit_persists_newline_and_rejects_old_concern(
         == 409
     )
     assert load_html_entries(images_path)[0].text == "C\\NB"
+
+
+def test_spacing_history_restores_related_rows_and_files(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+):
+    """Undo a spacing mistake, redo it and branch to a corrected decision.
+
+    Arguments:
+        tmp_path: isolated image and validation data
+        monkeypatch: deterministic gap measurement
+    """
+    images_path = make_two_image_ocr_html_dir(tmp_path, text_1="甲 乙", text_2="甲 乙")
+    patch_ocr_validation_bboxes(monkeypatch, [Bbox(0, 10, 0, 20), Bbox(87, 97, 0, 20)])
+    session = _session(images_path, tmp_path)
+    manager = session.manager
+    manager.char_dims_by_n[1].update({"甲": {(10, 20)}, "乙": {(10, 20)}})
+    pair = ("甲", "乙")
+    manager.char_pair_gaps[pair] = (25, 88, 90, 200)
+    client = create_app(session).test_client()
+    page = client.get("/?status=spacing").data
+    assert page.index(b"undo.svg") < page.index(b"redo.svg") < page.index(b"Font size")
+    form = _form_values(page)
+    gap = "/subtitles/0/concern/gap?status=spacing"
+    history = "/history?status=spacing"
+    response = client.post(gap, data={**form, "action": "adjacent"}, headers=_HTMX)
+    assert response.status_code == 200
+    assert b"Undo edit to subtitle 1" in response.data
+    assert b"0 matching subtitles" in response.data
+    assert manager.char_pair_gaps[pair] == (77, 88, 90, 200)
+    assert [s.text for s in load_html_entries(images_path)] == ["甲乙"] * 2
+    gaps_path = tmp_path / "validation/char_pair_gaps.csv"
+    output_path = tmp_path / "validated.srt"
+    saved = (gaps_path.read_bytes(), output_path.read_bytes())
+    undo = {"csrf": form["csrf"], "history_version": "1", "action": "undo"}
+    restored = client.post(history, data=undo, headers=_HTMX)
+    assert restored.status_code == 200
+    assert b"2 matching subtitles" in restored.data
+    assert b'data-restored-subtitle="1"' in restored.data
+    assert b"Redo edit to subtitle 1" in restored.data
+    assert manager.char_pair_gaps[pair] == (25, 88, 90, 200)
+    assert pair not in manager.user_char_pair_gaps
+    assert not gaps_path.read_bytes()
+    assert output_path.read_text(encoding="utf-8").count("甲 乙") == 2
+    assert [s.text for s in load_html_entries(images_path)] == ["甲 乙"] * 2
+    assert client.post(history, data=undo).status_code == 409
+    redo = {**undo, "action": "redo", "history_version": "2"}
+    assert client.post(history, data=redo).status_code == 303
+    assert (gaps_path.read_bytes(), output_path.read_bytes()) == saved
+    assert (
+        client.post(history, data={**undo, "history_version": "3"}).status_code == 303
+    )
+    assert client.post(gap, data={**form, "action": "space"}).status_code == 303
+    assert manager.char_pair_gaps[pair] == (25, 77, 90, 200)
+    assert [s.text for s in load_html_entries(images_path)] == ["甲　乙"] * 2
+    assert session.redo_number is None
+    assert (
+        client.post(history, data={**redo, "history_version": "5"}).status_code == 400
+    )
+
+
+@mark.parametrize("dev", [False, True])
+@mark.parametrize("shared", [False, True])
+def test_character_history_restores_box_selection(
+    tmp_path: Path, monkeypatch: MonkeyPatch, shared: bool, dev: bool
+):
+    """Undo and redo both kinds of learned dimensions, retaining the preview.
+
+    Arguments:
+        tmp_path: isolated validation data
+        monkeypatch: deterministic boxes
+        shared: whether two letters share one box
+        dev: whether to use an isolated stand-in for packaged training data
+    """
+    text = "X"
+    name = "char_dims_1.csv"
+    if shared:
+        text = "XY"
+        name = "char_grp_dims.csv"
+    images_path = make_ocr_html_dir(tmp_path, text=text)
+    patch_ocr_validation_bboxes(monkeypatch, [Bbox(0, 42, 0, 44)])
+    session = _session(images_path, tmp_path)
+    data_dir_path = tmp_path / "validation"
+    if dev:
+        data_dir_path = tmp_path / "data/ocr"
+        data_dir_path.mkdir(parents=True)
+        monkeypatch.setattr(
+            "scinoephile.image.ocr.validation.validation_manager.package_root", tmp_path
+        )
+        session.manager.dev = True
+    client = create_app(session).test_client()
+    url = "/subtitles/0/concern/char"
+    form = _form_values(client.get("/").data)
+    if shared:
+        preview = client.post(url, data={**form, "action": "add-char"}, headers=_HTMX)
+        form = _form_values(preview.data)
+        assert session.undo_number is None
+    assert client.post(url, data={**form, "action": "accept"}).status_code == 303
+    path = data_dir_path / name
+    assert path.read_text(encoding="utf-8") == f"{text},42,44\n"
+    assert session.subtitle_row(0).status == "done"
+    session.restore_edit(action="undo")
+    assert session.subtitle_row(0).version == form["version"]
+    assert not path.read_bytes()
+    session.restore_edit(action="redo")
+    assert session.subtitle_row(0).status == "done"
+    assert path.read_text(encoding="utf-8") == f"{text},42,44\n"
+
+
+def test_text_history_with_multiple_edits(tmp_path: Path):
+    """Check successive text saves, undos, and redos.
+
+    Arguments:
+        tmp_path: isolated image and validation data
+    """
+    images_path = make_ocr_html_dir(tmp_path, text="A")
+    session = _session(images_path, tmp_path)
+    client = create_app(session).test_client()
+    for text in ("B", "C"):
+        fields = _form_values(client.get("/?status=all").data)
+        response = client.post("/subtitles/0/text", data={**fields, "text": text})
+        assert response.status_code == 303
+    for action, expected in (
+        ("undo", "B"),
+        ("undo", "A"),
+        ("redo", "B"),
+        ("redo", "C"),
+    ):
+        session.restore_edit(action=action)
+        assert session.subtitle_row(0).text == expected
+        assert load_html_entries(images_path)[0].text == expected
 
 
 def _form_values(html: bytes) -> dict[str, str]:

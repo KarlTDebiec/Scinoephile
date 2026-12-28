@@ -4,9 +4,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Generator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from logging import getLogger
 from pathlib import Path
 from statistics import median
+from threading import RLock
 
 from scinoephile.common import package_root
 from scinoephile.common.validation import val_input_dir_path, val_output_dir_path
@@ -37,13 +41,29 @@ from .char_pair_gaps import (
 )
 from .gap_cursor import GapCursor
 
-__all__ = ["MAX_CHAR_DIM_BBOXES", "ValidationManager"]
+__all__ = ["MAX_CHAR_DIM_BBOXES", "TrainingChanges", "ValidationManager"]
 
 
 logger = getLogger(__name__)
 
 MAX_CHAR_DIM_BBOXES = 7
 """Maximum supported bbox count for one character."""
+
+
+type _Cutoffs = tuple[int, int, int, int]
+"""Thresholds separating adjacent, space and tab decisions."""
+
+
+@dataclass
+class TrainingChanges:
+    """Rules changed by one edit, including automatic learning during rescans."""
+
+    dimensions: list[tuple[str, tuple[int, ...]]] = field(default_factory=list)
+    """New single-character and shared-box measurements."""
+    gaps: dict[tuple[str, str], tuple[_Cutoffs | None, _Cutoffs | None]] = field(
+        default_factory=dict
+    )
+    """Effective and user-specific cutoffs before each changed pair's first update."""
 
 
 class ValidationManager:
@@ -96,11 +116,65 @@ class ValidationManager:
         self._training_revision = 0
         self._character_revisions: dict[str, int] = {}
         self._gap_revisions: dict[tuple[str, str], int] = {}
+        self._recording: TrainingChanges | None = None
+        self.lock = RLock()
+        """Serialize training across editors that share this manager."""
 
     @property
     def training_revision(self) -> int:
         """Revision of the learned character and spacing rules in memory."""
         return self._training_revision
+
+    @contextmanager
+    def record_training(self) -> Generator[TrainingChanges]:
+        """Record rule edits without copying the full training set.
+
+        Yields:
+            changes made during the enclosed action
+        """
+        changes = TrainingChanges()
+        self._recording = changes
+        try:
+            yield changes
+        finally:
+            self._recording = None
+
+    def restore_training(self, changes: TrainingChanges, *, undo: bool):
+        """Reverse or reapply one recorded edit in memory and on disk.
+
+        Arguments:
+            changes: training changes to exchange with the current rules
+            undo: whether to remove the learned dimensions or reapply them
+        """
+        for label, dims in changes.dimensions:
+            if undo:
+                self._remove_dimensions(label, dims)
+            elif len(label) == 1:
+                self.update_char_dims(label, dims)
+            else:
+                self.update_char_grp_dims(label, dims)
+
+        # An absent user override must reveal any underlying packaged rule.
+        for pair, (effective, override) in changes.gaps.items():
+            changes.gaps[pair] = (
+                self.char_pair_gaps.get(pair),
+                self.user_char_pair_gaps.get(pair),
+            )
+            for mapping_gaps, value in (
+                (self.char_pair_gaps, effective),
+                (self.user_char_pair_gaps, override),
+            ):
+                if value is None:
+                    mapping_gaps.pop(pair, None)
+                else:
+                    mapping_gaps[pair] = value
+            self._training_revision += 1
+            self._gap_revisions[pair] = self._training_revision
+        if changes.gaps:
+            output_gaps = self.user_char_pair_gaps
+            if self.dev:
+                output_gaps = self.char_pair_gaps
+            save_char_pair_gaps(output_gaps, self._char_pair_gaps_path())
 
     def training_changes_since(
         self, revision: int
@@ -220,6 +294,41 @@ class ValidationManager:
             if file_path.exists():
                 self.user_char_pair_gaps = load_char_pair_gaps(file_path)
                 self.char_pair_gaps.update(self.user_char_pair_gaps)
+
+    def _remove_dimensions(self, label: str, dims: tuple[int, ...]):
+        """Remove a measurement introduced by one approval.
+
+        Arguments:
+            label: character or group sharing one box
+            dims: accepted dimensions
+        """
+        if len(label) == 1:
+            n = (len(dims) + 1) // 3
+            rules = self.char_dims_by_n[n]
+            user_rules = self.user_char_dims_by_n.get(n, {})
+        else:
+            n = len(label)
+            rules = self.char_grp_dims_by_n[n]
+            user_rules = self.user_char_grp_dims_by_n.get(n, {})
+        for mapping in (rules, user_rules):
+            if label in mapping:
+                mapping[label].discard(dims)
+                if not mapping[label]:
+                    del mapping[label]
+        self._training_revision += 1
+        self._character_revisions[label[0]] = self._training_revision
+        if len(label) == 1:
+            output = user_rules
+            if self.dev:
+                output = rules
+            save_char_dims(output, self._char_dims_path(n))
+        else:
+            if n == 2:
+                self._gap_revisions[(label[0], label[1])] = self._training_revision
+            groups = self.user_char_grp_dims_by_n
+            if self.dev:
+                groups = self.char_grp_dims_by_n
+            save_char_grp_dims(groups, self._char_grp_dims_path())
 
     def _validate_sub(self, sub: ImageSubtitle, sub_idx: int) -> list[str]:
         """Validate per-character bboxes for a subtitle.
@@ -582,6 +691,8 @@ class ValidationManager:
         if dims in dims_set:
             return
         dims_set.add(dims)
+        if self._recording is not None:
+            self._recording.dimensions.append((char, dims))
         self._training_revision += 1
         self._character_revisions[char] = self._training_revision
         logger.info(f"Added ({char}, {dims})")
@@ -608,6 +719,8 @@ class ValidationManager:
         if dims in dims_set:
             return
         dims_set.add(dims)
+        if self._recording is not None:
+            self._recording.dimensions.append((group, dims))
         self._training_revision += 1
         self._character_revisions[group[0]] = self._training_revision
         if n == 2:
@@ -632,6 +745,10 @@ class ValidationManager:
         previous_cutoffs = self.char_pair_gaps.get(char_pair)
         if previous_cutoffs == cutoffs:
             return
+        if self._recording is not None:
+            self._recording.gaps.setdefault(
+                char_pair, (previous_cutoffs, self.user_char_pair_gaps.get(char_pair))
+            )
         if cutoffs == get_default_char_pair_cutoffs(*char_pair):
             self.char_pair_gaps[char_pair] = cutoffs
             if previous_cutoffs is None:

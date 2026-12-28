@@ -92,7 +92,10 @@ def run_app(
                 "using an available port instead"
             )
             server_port = 0
-        with werkzeug_serving.make_server(host, server_port, app) as server:
+        # Browsers may open idle connections before sending a page or image request
+        with werkzeug_serving.make_server(
+            host, server_port, app, threaded=True
+        ) as server:
             logger.info("Checking subtitle boxes, characters, and spacing")
             session.prepare()
             url_host = _url_host(host)

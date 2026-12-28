@@ -84,7 +84,7 @@ def test_run_app_wraps_server_errors(monkeypatch: MonkeyPatch):
     )
     monkeypatch.setattr(
         "werkzeug.serving.make_server",
-        lambda host, port, app: (_ for _ in ()).throw(
+        lambda host, port, app, *, threaded: (_ for _ in ()).throw(
             OSError(f"cannot bind {host}:{port}")
         ),
     )
@@ -161,16 +161,20 @@ def test_run_app_uses_available_port_when_requested_port_is_in_use(
 
     captured: dict[str, int] = {}
 
-    def fake_make_server(host: str, port: int, app: object) -> nullcontext[FakeServer]:
+    def fake_make_server(
+        host: str, port: int, app: object, *, threaded: bool
+    ) -> nullcontext[FakeServer]:
         """Fake Werkzeug server factory.
 
         Arguments:
             host: host address to bind
             port: port to bind
             app: WSGI app
+            threaded: whether each connection has its own request thread
         Returns:
             context manager containing the fake server
         """
+        assert threaded is True
         captured["port"] = port
         return nullcontext(FakeServer())
 
