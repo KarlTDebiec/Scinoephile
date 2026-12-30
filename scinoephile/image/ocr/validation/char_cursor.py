@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from scinoephile.image.bbox import Bbox
 from scinoephile.image.subtitles import ImageSubtitle
 
+from .ocr_text import get_ocr_text
+
 __all__ = ["CharCursor"]
 
 
@@ -44,13 +46,18 @@ class CharCursor:
     @property
     def char(self) -> str:
         """Current character."""
-        return self.sub.text_with_newline[self.char_idx]
+        return self.text[self.char_idx]
 
     @property
     def intro_msg(self) -> str:
         """Message intro for the current character index."""
-        text = self.sub.text_with_newline.replace(chr(10), "\\n")
+        text = self.text.replace(chr(10), "\\n")
         return f"Sub {self.sub_idx + 1:4d} | Char {self.char_idx + 1:2d} | {text}"
+
+    @property
+    def text(self) -> str:
+        """Visible characters paired with the detected boxes."""
+        return get_ocr_text(self.sub.text).plain
 
     def advance(self, *, n_chars: int, n_bboxes: int):
         """Advance cursor indices.
@@ -82,4 +89,4 @@ class CharCursor:
         Returns:
             character group
         """
-        return self.sub.text_with_newline[self.char_idx : self.char_idx + n_chars]
+        return self.text[self.char_idx : self.char_idx + n_chars]

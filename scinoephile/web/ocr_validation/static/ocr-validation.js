@@ -128,8 +128,31 @@ function requestOcrSave(form) {
 function enhanceOcrForms(root) {
     for (const form of root.querySelectorAll("[data-ocr-text]")) {
         form.closest(".ocr-row").classList.add("is-enhanced");
+        const result = form.closest(".ocr-row").querySelector(".ocr-validation");
+        applyOcrStyle(form.elements.namedItem("text"), result);
         syncOcrSave(form);
     }
+}
+
+/**
+ * Style the textarea itself for whole subtitles. Show mixed runs over the
+ * unfocused field without inserting markup into its value or editing surface.
+ * @param {HTMLTextAreaElement} input - Plain text field.
+ * @param {HTMLElement} result - Saved styling from the current row.
+ */
+function applyOcrStyle(input, result) {
+    input.classList.toggle("ocr-italic", result.hasAttribute("data-italic"));
+    input.form.querySelector(".ocr-runs")?.remove();
+    if (!result.dataset.runs || input.value !== result.dataset.text) return;
+    const preview = document.createElement("span");
+    preview.className = "ocr-runs";
+    preview.setAttribute("aria-hidden", "true");
+    for (const [text, italic] of JSON.parse(result.dataset.runs)) {
+        const part = document.createElement(italic ? "i" : "span");
+        part.textContent = text;
+        preview.append(part);
+    }
+    input.after(preview);
 }
 
 /**
@@ -143,6 +166,7 @@ function applyOcrResult(form, result, replaceText) {
     const saved = result.dataset.text;
     if (replaceText) input.value = saved;
     input.defaultValue = saved;
+    applyOcrStyle(input, result);
     form.elements.namedItem("version").value = result.dataset.version;
 }
 
@@ -265,6 +289,7 @@ if (window.htmx) {
     document.addEventListener("input", event => {
         const form = event.target.closest("[data-ocr-text]");
         if (!form) return;
+        form.querySelector(".ocr-runs")?.remove();
         ocrSaveState(form).error = "";
         syncOcrSave(form);
     });

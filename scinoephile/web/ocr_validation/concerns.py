@@ -10,6 +10,7 @@ from hashlib import sha256
 from typing import ClassVar
 
 from scinoephile.image.bbox import Bbox
+from scinoephile.image.ocr.validation.ocr_text import OcrText, get_ocr_text
 from scinoephile.lang.cmn.romanization import get_cmn_char_romanized
 from scinoephile.lang.yue.romanization import get_yue_char_romanized
 
@@ -242,7 +243,12 @@ class SubtitleRowView:
     @property
     def editable_text(self) -> str:
         """Subtitle text with literal line breaks for a textarea."""
-        return self.text.replace("\\N", "\n")
+        return self.ocr_text.plain
+
+    @property
+    def ocr_text(self) -> OcrText:
+        """Visible subtitle text and italic runs shared with the cursors."""
+        return get_ocr_text(self.text)
 
     @property
     def status(self) -> str:

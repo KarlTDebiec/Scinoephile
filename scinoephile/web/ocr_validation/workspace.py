@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from scinoephile.core.subtitles.search import parse_block_query
+from scinoephile.image.ocr.validation.ocr_text import get_ocr_text
 from scinoephile.web.blocks import SubtitleBlock
 
 from .concerns import FILTER_OPTIONS, get_review_status
@@ -38,7 +39,8 @@ def get_filtered_blocks(
             entry = session.entries[index]
             if (
                 block_query is None
-                and query not in f"{entry.index} {entry.text}".casefold()
+                and query
+                not in f"{entry.index} {get_ocr_text(entry.text).plain}".casefold()
             ):
                 continue
             kind = get_review_status(concerns[index])

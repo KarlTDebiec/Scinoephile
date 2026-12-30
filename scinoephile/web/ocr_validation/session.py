@@ -28,6 +28,7 @@ from scinoephile.image.ocr.validation.char_pair_gaps import (
     get_default_char_pair_cutoffs,
 )
 from scinoephile.image.ocr.validation.gap_cursor import GapCursor
+from scinoephile.image.ocr.validation.ocr_text import get_ocr_text
 from scinoephile.image.ocr.validation.validation_manager import TrainingChanges
 from scinoephile.image.subtitles import ImageSeries
 
@@ -132,7 +133,7 @@ class OcrValidationSession:
             f"{self.series.outline_color})"
         )
         self.text_font_size_px = self.series.text_font_size
-        text = "".join(entry.text for entry in self.entries)
+        text = "".join(get_ocr_text(entry.text).plain for entry in self.entries)
         if RE_HANZI.search(text):
             self.text_letter_spacing_px = 10
         else:
@@ -216,7 +217,7 @@ class OcrValidationSession:
                 previous = state.concern
                 previous_text = sub.text
                 previous_boxes = sub.bboxes
-                if not characters.isdisjoint(sub.text_with_newline):
+                if not characters.isdisjoint(get_ocr_text(sub.text).plain):
                     # A new shape can change how earlier boxes are grouped
                     self._remember_row(sub_idx)
                     del self._states[sub_idx]
@@ -409,7 +410,7 @@ class OcrValidationSession:
             boxes = gap.bbox_grp(2)
             # Show whole boxes while training only their facing characters
             groups = self._char_cursor(state).group_sizes
-            text = subtitle.text_with_newline
+            text = gap.text
             left_end = concern.char_1_idx + 1
             right_start = concern.char_2_idx
             spacing_labels = (
@@ -444,7 +445,11 @@ class OcrValidationSession:
             updated subtitle row view model
         """
         self._validate_sub_idx(sub_idx)
-        if text != self.entries[sub_idx].text:
+        previous = self.entries[sub_idx].text
+        original = get_ocr_text(previous)
+        visible = text.replace("\\N", "\n")
+        if visible != original.plain:
+            text = original.edited(visible)
             self._set_text(sub_idx, text, reset_state=True)
         return self.subtitle_row(sub_idx)
 
@@ -543,7 +548,7 @@ class OcrValidationSession:
         max_n_bboxes = self._max_n_bboxes(state)
         state.char_n_bboxes = min(state.char_n_bboxes, max_n_bboxes)
         dims = get_dims_tuple(cursor.bbox_grp(state.char_n_bboxes))
-        text = cursor.sub.text_with_newline
+        text = cursor.text
         following = cursor.char_idx + state.n_chars
         return CharDimsConcern(
             sub_idx=state.sub_idx,
@@ -714,7 +719,7 @@ class OcrValidationSession:
             next concern, or None when character validation is complete
         """
         cursor = self._char_cursor(state)
-        while cursor.char_idx < len(cursor.sub.text_with_newline):
+        while cursor.char_idx < len(cursor.text):
             if cursor.char in WHITESPACE_CHARS or cursor.char == "\n":
                 cursor.advance(n_chars=1, n_bboxes=0)
                 continue
@@ -749,7 +754,7 @@ class OcrValidationSession:
             next concern, or None when gap validation is complete
         """
         cursor = self._gap_cursor(state)
-        while cursor.char_1_idx < len(cursor.sub.text_with_newline) - 1:
+        while cursor.char_1_idx < len(cursor.text) - 1:
             prepared = cursor.prepare_gap()
             if prepared is None:
                 return None
@@ -865,13 +870,7 @@ class OcrValidationSession:
             replacement: replacement gap text
             reset_state: whether to rebuild this subtitle's validation state
         """
-        text = cursor.sub.text_with_newline
-        start_idx = cursor.char_1_idx + 1
-        end_idx = cursor.char_2_idx
-        updated_text = f"{text[:start_idx]}{replacement}{text[end_idx:]}"
-        cursor.sub.text = updated_text.replace("\n", "\\N")
-        cursor.char_2_idx = start_idx + len(replacement)
-        cursor.gap_chars = replacement
+        cursor.replace_gap(replacement)
         self._set_text(cursor.sub_idx, cursor.sub.text, reset_state=reset_state)
 
     def _resolve_adjacent_gap_action(

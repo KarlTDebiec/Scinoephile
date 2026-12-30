@@ -364,7 +364,7 @@ class ValidationManager:
         """
         messages = []
 
-        while cursor.char_idx < len(cursor.sub.text_with_newline):
+        while cursor.char_idx < len(cursor.text):
             # No validation to perform for whitespace
             if cursor.char in WHITESPACE_CHARS or cursor.char == "\n":
                 cursor.advance(n_chars=1, n_bboxes=0)
@@ -412,7 +412,7 @@ class ValidationManager:
         dims = get_dims_tuple(cursor.bboxes[cursor.bbox_idx])
         fuzzy_match = None
         for n_chars in sorted(self.char_grp_dims_by_n, reverse=True):
-            if cursor.char_idx + n_chars > len(cursor.sub.text_with_newline):
+            if cursor.char_idx + n_chars > len(cursor.text):
                 continue
             char_grp = cursor.char_grp(n_chars)
             if any(c in WHITESPACE_CHARS for c in char_grp) or "\n" in char_grp:
@@ -539,7 +539,7 @@ class ValidationManager:
         """
         messages = []
 
-        while cursor.char_1_idx < len(cursor.sub.text_with_newline) - 1:
+        while cursor.char_1_idx < len(cursor.text) - 1:
             prepared = cursor.prepare_gap()
             if prepared is None:
                 if cursor.bbox_1_idx >= len(cursor.bboxes) and cursor.char_1:
@@ -671,13 +671,7 @@ class ValidationManager:
             f"{cursor.intro_msg} | {cursor.gap_msg} | corrected gap text from "
             f"'{cursor.gap_chars_escaped}' to '{replacement_escaped}'"
         )
-        text = cursor.sub.text_with_newline
-        start_idx = cursor.char_1_idx + 1
-        end_idx = cursor.char_2_idx
-        updated_text = f"{text[:start_idx]}{replacement}{text[end_idx:]}"
-        cursor.sub.text = updated_text.replace("\n", "\\N")
-        cursor.char_2_idx = start_idx + len(replacement)
-        cursor.gap_chars = replacement
+        cursor.replace_gap(replacement)
 
     def update_char_dims(self, char: str, dims: tuple[int, ...]):
         """Update char dims and save.

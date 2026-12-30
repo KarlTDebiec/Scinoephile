@@ -13,6 +13,7 @@ from PIL import Image
 from pytest import MonkeyPatch, mark
 
 from scinoephile.image.bbox import Bbox
+from scinoephile.image.ocr.validation.ocr_text import get_ocr_text
 from scinoephile.web.ocr_validation.app import create_app
 from scinoephile.web.ocr_validation.html_index import load_html_entries
 from scinoephile.web.ocr_validation.session import OcrValidationSession
@@ -959,6 +960,89 @@ def test_text_history_with_multiple_edits(tmp_path: Path):
         session.restore_edit(action=action)
         assert session.subtitle_row(0).text == expected
         assert load_html_entries(images_path)[0].text == expected
+
+
+def test_italic_edit_persists_visible_letters(tmp_path: Path, monkeypatch: MonkeyPatch):
+    """Only letters enter the field and box review, and edits retain styling.
+
+    Arguments:
+        tmp_path: isolated image, training and subtitle files
+        monkeypatch: deterministic boxes
+    """
+    images = make_ocr_html_dir(tmp_path, text=r"{\i1}Sun{\i0}")
+    patch_ocr_validation_bboxes(monkeypatch, [Bbox(0, 42, 0, 44)])
+    session = _session(images, tmp_path)
+    client = create_app(session).test_client()
+    page = client.get("/")
+    assert b"<strong>S</strong>" in page.data
+    assert b'class="ocr-italic"' in page.data
+    assert b"\nSun</textarea>" in page.data
+    assert b"{\\i" not in page.data
+    assert b"Sun</textarea>" not in client.get(r"/?q=%5Ci1").data
+    form = _form_values(page.data)
+    result = client.post(
+        "/subtitles/0/text", data={**form, "text": "Sunset\r\nMoon"}, headers=_HTMX
+    )
+    assert result.status_code == 200
+    assert b"data-italic" in result.data
+    assert b"{\\i" not in result.data
+    assert load_html_entries(images)[0].text == r"{\i1}Sunset\NMoon{\i0}"
+    assert session.subtitle_row(0).editable_text == "Sunset\nMoon"
+    assert "<i>Sunset\nMoon</i>" in (tmp_path / "validated.srt").read_text(
+        encoding="utf-8"
+    )
+    session.restore_edit(action="undo")
+    assert session.subtitle_row(0).text == r"{\i1}Sun{\i0}"
+    session.restore_edit(action="redo")
+    assert session.subtitle_row(0).ocr_text.all_italic
+
+
+@mark.parametrize(
+    ("original", "spaced"),
+    [
+        (r"{\i1}AB{\i0}", r"{\i1}A B{\i0}"),
+        (r"{\i1}A{\i0}B", r"{\i1}A{\i0} B"),
+        (r"A{\i1}B{\i0}", r"A {\i1}B{\i0}"),
+    ],
+)
+def test_italic_gap_labels_and_spacing(
+    tmp_path: Path, monkeypatch: MonkeyPatch, original: str, spaced: str
+):
+    """Measure the real pair and preserve the style on both sides of a gap.
+
+    Arguments:
+        tmp_path: isolated validation files
+        monkeypatch: deterministic boxes
+        original: styled text without a space
+        spaced: expected styled text after inserting a space
+    """
+    images = make_ocr_html_dir(tmp_path, text=original)
+    patch_ocr_validation_bboxes(monkeypatch, [Bbox(0, 10, 0, 20), Bbox(14, 24, 0, 20)])
+    session = prepared_gap_session(images, tmp_path)
+    client = create_app(session).test_client()
+    page = client.get("/")
+    assert session.subtitle_row(0).spacing_labels == ("A", "B")
+    assert b"\nAB</textarea>" in page.data
+    assert b"{\\i" not in page.data
+    if not get_ocr_text(original).all_italic:
+        assert b"data-runs=" in page.data
+    result = client.post(
+        "/subtitles/0/concern/gap",
+        data={**_form_values(page.data), "action": "space"},
+        headers=_HTMX,
+    )
+    assert result.status_code == 200
+    assert load_html_entries(images)[0].text == spaced
+    assert session.subtitle_row(0).editable_text == "A B"
+    assert set(session.manager.user_char_pair_gaps) == {("A", "B")}
+
+
+def test_italic_runs_survive_edits():
+    """Preserve partial italics, line boundaries and literal punctuation."""
+    source = get_ocr_text(r"Read <i>thiz</i> {x}\N3 < 5")
+    assert source.plain == "Read thiz {x}\n3 < 5"
+    assert source.edited("Read this {x}\n3 < 5") == r"Read {\i1}this{\i0} {x}\N3 < 5"
+    assert get_ocr_text(r"{\i1}One{\i0}\N{\i1}two{\i0}").all_italic
 
 
 def _form_values(html: bytes) -> dict[str, str]:

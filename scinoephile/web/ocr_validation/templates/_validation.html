@@ -2,6 +2,7 @@
      class="ocr-validation"
      {% if related|default(false) %}hx-swap-oob="outerHTML" data-ocr-related{% endif %}
      data-version="{{ row.version }}"
+     {% if row.ocr_text.all_italic %}data-italic{% elif row.ocr_text.italic %}data-runs='{{ row.ocr_text.runs|tojson }}'{% endif %}
      data-text="{{ row.editable_text }}"
      data-visible="{{ visible|default(true)|lower }}">
   {% if row.concern %}

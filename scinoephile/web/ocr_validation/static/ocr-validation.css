@@ -66,8 +66,24 @@
 /* Match the text editor to the image's size and glyph appearance */
 .subtitle-frame form {
   margin-top: .5rem;
+  position: relative;
 
-  & textarea {
+  & textarea.ocr-italic { font-style: italic; }
+
+  /* Mixed runs share the native field's geometry until it receives focus. */
+  & .ocr-runs {
+    box-sizing: border-box;
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    white-space: pre;
+    pointer-events: none;
+    border: 1px solid transparent;
+  }
+  & textarea:focus + .ocr-runs { display: none; }
+  & textarea:not(:focus):has(+ .ocr-runs) { opacity: 0; }
+
+  & textarea, & .ocr-runs {
     --outline: var(--glyph-edge);
     --font-size: var(--ocr-font-size-px, var(--glyph-native-size));
     --font-scale: calc(var(--font-size) / var(--glyph-native-size));

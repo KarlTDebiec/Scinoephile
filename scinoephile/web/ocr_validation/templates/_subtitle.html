@@ -29,6 +29,7 @@
       <input type="hidden" name="version" value="{{ row.version }}">
       <textarea id="subtitle-text-{{ row.sub_idx }}"
                 name="text"
+                {% if row.ocr_text.all_italic %}class="ocr-italic"{% endif %}
                 aria-label="Edit subtitle {{ row.number }} text"
                 autocomplete="off"
                 rows="1"
