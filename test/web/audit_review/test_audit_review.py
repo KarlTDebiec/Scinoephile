@@ -389,6 +389,7 @@ def test_empty_case_files_and_rebuildable_srt(tmp_path: Path):
         language=Language.eng,
     )
     assert reopened.outfile_path.read_bytes() == output
+    assert not list(tmp_path.glob("*.lock"))
     assert reopened.rows()[0].reviewed == "Edited manually."
     assert all(row.proofreading_verified for row in reopened.rows())
     assert not any(row.verified for row in reopened.rows())

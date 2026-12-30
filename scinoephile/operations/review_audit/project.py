@@ -31,7 +31,6 @@ from .filters import AuditFilters
 from .project_files import (
     backup_review_files,
     get_file_hashes,
-    lock_review_files,
     render_review_srt,
     write_files,
 )
@@ -41,6 +40,9 @@ from .source_images import SourceImages
 from .verification import get_verification_selection
 
 __all__ = ["ReviewAuditProject"]
+
+# Sessions in this process share a lock only when editing the same output
+_project_locks: dict[Path, RLock] = {}
 
 
 class ReviewAuditProject:
@@ -69,7 +71,6 @@ class ReviewAuditProject:
         Raises:
             ScinoephileError: if files, paths, or review decisions are invalid
         """
-        self._lock = RLock()
         self._auditing_running = False
         self._proofreading_running = False
         try:
@@ -83,23 +84,18 @@ class ReviewAuditProject:
             self.audit_json_path = val_output_path(
                 audit_json_path, exist_ok=True, create=False
             )
-            self._lock_path = self.outfile_path.with_name(
-                f".{self.outfile_path.stem}.audit.lock"
-            )
             paths = [
                 self.infile_path,
                 self.outfile_path,
                 self.proofreading_json_path,
                 self.audit_json_path,
-                self._lock_path,
             ]
             if len(set(paths)) != len(paths):
-                raise ValueError(
-                    "Input, output, test-case JSON, and lock paths must differ"
-                )
+                raise ValueError("Input, output, and test-case JSON paths must differ")
             if self.outfile_path.suffix.lower() != ".srt":
                 raise ValueError("The edited subtitle output must be an SRT file")
-            with lock_review_files(self._lock_path):
+            self._lock = _project_locks.setdefault(self.outfile_path, RLock())
+            with self._lock:
                 self._load_project(language)
         except (OSError, ValueError) as exc:
             raise ScinoephileError(f"Unable to open review editor: {exc}") from exc
@@ -147,7 +143,7 @@ class ReviewAuditProject:
         Raises:
             ValueError: if output is absent, a worker is active, or no rows qualify
         """
-        with self._lock, lock_review_files(self._lock_path):
+        with self._lock:
             if self._auditing_running or self._proofreading_running:
                 raise ValueError("Wait for the current operation to finish")
             if not self.outfile_path.exists():
@@ -175,7 +171,7 @@ class ReviewAuditProject:
         Raises:
             ValueError: if another run or an external edit conflicts
         """
-        with self._lock, lock_review_files(self._lock_path):
+        with self._lock:
             if self._proofreading_running or self._auditing_running:
                 raise ValueError("A proofreading or audit run is already running")
             if self.outfile_path.exists() and not rerun:
@@ -213,7 +209,7 @@ class ReviewAuditProject:
             ValueError: if the case or reservation does not match the current block
             ScinoephileError: if the case cannot be persisted
         """
-        with self._lock, lock_review_files(self._lock_path):
+        with self._lock:
             if not self._auditing_running:
                 raise ValueError("No audit run is active")
             self._check_file_hashes()
@@ -248,7 +244,7 @@ class ReviewAuditProject:
             ValueError: if the reservation is stale or revisions cannot be saved as SRT
             ScinoephileError: if publishing the output fails
         """
-        with self._lock, lock_review_files(self._lock_path):
+        with self._lock:
             if not self._proofreading_running:
                 raise ValueError("No proofreading run is active")
             self._check_file_hashes()
@@ -333,7 +329,7 @@ class ReviewAuditProject:
             ValueError: if an edit or verification is invalid or stale
             ScinoephileError: if saving files fails
         """
-        with self._lock, lock_review_files(self._lock_path):
+        with self._lock:
             current = next((row for row in self._rows if row.key == key), None)
             if current is None:
                 raise KeyError(key)
@@ -391,7 +387,7 @@ class ReviewAuditProject:
             ValueError: if output is absent, work is active, or the selection changed
             ScinoephileError: if verification cannot be persisted
         """
-        with self._lock, lock_review_files(self._lock_path):
+        with self._lock:
             if not self.outfile_path.exists():
                 raise ValueError("Run proofreading before verifying subtitles")
             if self._proofreading_running or self._auditing_running:
