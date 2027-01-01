@@ -62,6 +62,7 @@ def create_app(audit: ReviewAuditProject, *, title: str | None = None) -> FlaskA
         """
         return {
             "title": title,
+            "image_paths": audit.images.paths,
             "provider_names": get_provider_names(),
             "reasoning_levels": tuple(ReasoningEffort),
         }

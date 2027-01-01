@@ -128,8 +128,31 @@ function requestOcrSave(form) {
 function enhanceOcrForms(root) {
     for (const form of root.querySelectorAll("[data-ocr-text]")) {
         form.closest(".ocr-row").classList.add("is-enhanced");
+        const result = form.closest(".ocr-row").querySelector(".ocr-validation");
+        applyOcrStyle(form.elements.namedItem("text"), result);
         syncOcrSave(form);
     }
+}
+
+/**
+ * Style the textarea itself for whole subtitles. Show mixed runs over the
+ * unfocused field without inserting markup into its value or editing surface.
+ * @param {HTMLTextAreaElement} input - Plain text field.
+ * @param {HTMLElement} result - Saved styling from the current row.
+ */
+function applyOcrStyle(input, result) {
+    input.classList.toggle("ocr-italic", result.hasAttribute("data-italic"));
+    input.form.querySelector(".ocr-runs")?.remove();
+    if (!result.dataset.runs || input.value !== result.dataset.text) return;
+    const preview = document.createElement("span");
+    preview.className = "ocr-runs";
+    preview.setAttribute("aria-hidden", "true");
+    for (const [text, italic] of JSON.parse(result.dataset.runs)) {
+        const part = document.createElement(italic ? "i" : "span");
+        part.textContent = text;
+        preview.append(part);
+    }
+    input.after(preview);
 }
 
 /**
@@ -143,6 +166,7 @@ function applyOcrResult(form, result, replaceText) {
     const saved = result.dataset.text;
     if (replaceText) input.value = saved;
     input.defaultValue = saved;
+    applyOcrStyle(input, result);
     form.elements.namedItem("version").value = result.dataset.version;
 }
 
@@ -265,6 +289,7 @@ if (window.htmx) {
     document.addEventListener("input", event => {
         const form = event.target.closest("[data-ocr-text]");
         if (!form) return;
+        form.querySelector(".ocr-runs")?.remove();
         ocrSaveState(form).error = "";
         syncOcrSave(form);
     });
@@ -294,6 +319,30 @@ if (window.htmx) {
     });
     document.addEventListener("htmx:beforeRequest", event => {
         const requestForm = event.detail.elt;
+        if (requestForm.id === "ocr-history") {
+            const open = Array.from(document.querySelectorAll(
+                "details.subtitle-block[open]"), block => block.id);
+            event.detail.xhr.addEventListener("loadend", () => {
+                if (requestForm.isConnected) return;
+                for (const id of open) {
+                    const block = document.getElementById(id);
+                    if (block) block.open = true;
+                }
+                const restored = document.querySelector("#workspace")
+                    .dataset
+                    .restoredSubtitle;
+                const row = document.getElementById("sub-" + restored);
+                if (row) {
+                    row.closest(".subtitle-block").open = true;
+                    row.closest(".ocr-row").scrollIntoView({
+                        block: "nearest"
+                    });
+                }
+            }, {
+                once: true
+            });
+            return;
+        }
         const action = requestForm.matches("[data-ocr-action]");
         if (!action && !requestForm.matches("[data-ocr-text]")) return;
         const form = requestForm.closest(".ocr-row").querySelector(

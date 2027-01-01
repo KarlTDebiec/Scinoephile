@@ -12,6 +12,11 @@ from test.helpers import parametrize
     ("text", "expected"),
     [
         ("hello\\N-\\Nworld", "hello\\Nworld"),
+        ("Use <i>this</i> one.", r"Use {\i1}this{\i0} one."),
+        (r"Use {\i1}this{\i0} one.", r"Use {\i1}this{\i0} one."),
+        ("<i>Two</i> <i>words</i>", r"{\i1}Two words{\i0}"),
+        ("<i>One</i><i>word</i>", r"{\i1}Oneword{\i0}"),
+        ("<i>3 < 5</i> and 5 > 3", r"{\i1}3 〈 5{\i0} and 5 〉 3"),
         (
             '<font face="Monospace">{\\an7}WOODY:\xa0Look out!</font>',
             "WOODY: Look out!",

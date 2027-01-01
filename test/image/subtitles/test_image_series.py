@@ -357,6 +357,37 @@ def test_series_fill_and_outline_colors():
     assert series.outline_color == 0
 
 
+def test_series_colors_ignore_transparent_rgb():
+    """Detect black strokes even when transparent pixels contain bright colors."""
+    img = Image.new("RGBA", (3, 3), (100, 255, 100, 0))
+    img.putpixel((1, 1), (0, 0, 0, 255))
+    img.putpixel((1, 2), (255, 255, 255, 255))
+    series = ImageSeries(events=[ImageSubtitle(start=0, end=1000, img=img)])
+
+    assert (series.fill_color, series.outline_color) == (255, 0)
+
+
+@parametrize(
+    "pixel, colors",
+    [
+        param((16, 0), (255, 0), id="transparent"),
+        param((16, 255), (16, 255), id="dark"),
+        param((218, 255), (218, 0), id="light"),
+    ],
+)
+def test_series_colors_without_outline(pixel: tuple[int, int], colors: tuple[int, int]):
+    """Preserve the lone visible color and use a contrasting outline.
+
+    Arguments:
+        pixel: grayscale and alpha values
+        colors: expected fill and outline
+    """
+    img = Image.new("LA", (3, 3), pixel)
+    series = ImageSeries(events=[ImageSubtitle(start=0, end=1000, img=img)])
+
+    assert (series.fill_color, series.outline_color) == colors
+
+
 def test_text_font_size_defaults_when_no_bboxes():
     """Test text font size falls back when no bboxes are present."""
     series = ImageSeries(

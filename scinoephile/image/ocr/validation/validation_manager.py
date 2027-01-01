@@ -4,16 +4,25 @@
 
 from __future__ import annotations
 
+from collections.abc import Generator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from logging import getLogger
 from pathlib import Path
 from statistics import median
+from threading import RLock
 
 from scinoephile.common import package_root
 from scinoephile.common.validation import val_input_dir_path, val_output_dir_path
 from scinoephile.core import ScinoephileError
 from scinoephile.core.paths import get_runtime_data_root_path
 from scinoephile.core.text import RE_HANZI, WHITESPACE_CHARS
+from scinoephile.image.bbox import Bbox
 from scinoephile.image.bboxes import get_bboxes, get_merged_bbox
+from scinoephile.image.colors import (
+    get_fill_and_outline_colors,
+    get_grayscale_and_alpha_arrs,
+)
 from scinoephile.image.subtitles import ImageSeries, ImageSubtitle
 
 from .char_cursor import CharCursor
@@ -32,13 +41,29 @@ from .char_pair_gaps import (
 )
 from .gap_cursor import GapCursor
 
-__all__ = ["MAX_CHAR_DIM_BBOXES", "ValidationManager"]
+__all__ = ["MAX_CHAR_DIM_BBOXES", "TrainingChanges", "ValidationManager"]
 
 
 logger = getLogger(__name__)
 
-MAX_CHAR_DIM_BBOXES = 6
+MAX_CHAR_DIM_BBOXES = 7
 """Maximum supported bbox count for one character."""
+
+
+type _Cutoffs = tuple[int, int, int, int]
+"""Thresholds separating adjacent, space and tab decisions."""
+
+
+@dataclass
+class TrainingChanges:
+    """Rules changed by one edit, including automatic learning during rescans."""
+
+    dimensions: list[tuple[str, tuple[int, ...]]] = field(default_factory=list)
+    """New single-character and shared-box measurements."""
+    gaps: dict[tuple[str, str], tuple[_Cutoffs | None, _Cutoffs | None]] = field(
+        default_factory=dict
+    )
+    """Effective and user-specific cutoffs before each changed pair's first update."""
 
 
 class ValidationManager:
@@ -91,11 +116,65 @@ class ValidationManager:
         self._training_revision = 0
         self._character_revisions: dict[str, int] = {}
         self._gap_revisions: dict[tuple[str, str], int] = {}
+        self._recording: TrainingChanges | None = None
+        self.lock = RLock()
+        """Serialize training across editors that share this manager."""
 
     @property
     def training_revision(self) -> int:
         """Revision of the learned character and spacing rules in memory."""
         return self._training_revision
+
+    @contextmanager
+    def record_training(self) -> Generator[TrainingChanges]:
+        """Record rule edits without copying the full training set.
+
+        Yields:
+            changes made during the enclosed action
+        """
+        changes = TrainingChanges()
+        self._recording = changes
+        try:
+            yield changes
+        finally:
+            self._recording = None
+
+    def restore_training(self, changes: TrainingChanges, *, undo: bool):
+        """Reverse or reapply one recorded edit in memory and on disk.
+
+        Arguments:
+            changes: training changes to exchange with the current rules
+            undo: whether to remove the learned dimensions or reapply them
+        """
+        for label, dims in changes.dimensions:
+            if undo:
+                self._remove_dimensions(label, dims)
+            elif len(label) == 1:
+                self.update_char_dims(label, dims)
+            else:
+                self.update_char_grp_dims(label, dims)
+
+        # An absent user override must reveal any underlying packaged rule.
+        for pair, (effective, override) in changes.gaps.items():
+            changes.gaps[pair] = (
+                self.char_pair_gaps.get(pair),
+                self.user_char_pair_gaps.get(pair),
+            )
+            for mapping_gaps, value in (
+                (self.char_pair_gaps, effective),
+                (self.user_char_pair_gaps, override),
+            ):
+                if value is None:
+                    mapping_gaps.pop(pair, None)
+                else:
+                    mapping_gaps[pair] = value
+            self._training_revision += 1
+            self._gap_revisions[pair] = self._training_revision
+        if changes.gaps:
+            output_gaps = self.user_char_pair_gaps
+            if self.dev:
+                output_gaps = self.char_pair_gaps
+            save_char_pair_gaps(output_gaps, self._char_pair_gaps_path())
 
     def training_changes_since(
         self, revision: int
@@ -216,6 +295,41 @@ class ValidationManager:
                 self.user_char_pair_gaps = load_char_pair_gaps(file_path)
                 self.char_pair_gaps.update(self.user_char_pair_gaps)
 
+    def _remove_dimensions(self, label: str, dims: tuple[int, ...]):
+        """Remove a measurement introduced by one approval.
+
+        Arguments:
+            label: character or group sharing one box
+            dims: accepted dimensions
+        """
+        if len(label) == 1:
+            n = (len(dims) + 1) // 3
+            rules = self.char_dims_by_n[n]
+            user_rules = self.user_char_dims_by_n.get(n, {})
+        else:
+            n = len(label)
+            rules = self.char_grp_dims_by_n[n]
+            user_rules = self.user_char_grp_dims_by_n.get(n, {})
+        for mapping in (rules, user_rules):
+            if label in mapping:
+                mapping[label].discard(dims)
+                if not mapping[label]:
+                    del mapping[label]
+        self._training_revision += 1
+        self._character_revisions[label[0]] = self._training_revision
+        if len(label) == 1:
+            output = user_rules
+            if self.dev:
+                output = rules
+            save_char_dims(output, self._char_dims_path(n))
+        else:
+            if n == 2:
+                self._gap_revisions[(label[0], label[1])] = self._training_revision
+            groups = self.user_char_grp_dims_by_n
+            if self.dev:
+                groups = self.char_grp_dims_by_n
+            save_char_grp_dims(groups, self._char_grp_dims_path())
+
     def _validate_sub(self, sub: ImageSubtitle, sub_idx: int) -> list[str]:
         """Validate per-character bboxes for a subtitle.
 
@@ -227,30 +341,30 @@ class ValidationManager:
         """
         sub.bboxes = get_bboxes(sub.img)
 
-        char_messages = self._validate_chars(sub, sub_idx)
+        chars = CharCursor(sub=sub, sub_idx=sub_idx)
+        char_messages = self._validate_chars(chars)
         if len(char_messages) > 0:
             return char_messages
 
         original_text = sub.text
-        gap_messages = self._validate_gaps(sub, sub_idx)
+        gaps = GapCursor(sub=sub, sub_idx=sub_idx, pending_groups=chars.group_sizes)
+        gap_messages = self._validate_gaps(gaps)
         if len(gap_messages) > 0:
             sub.text = original_text
 
         return char_messages + gap_messages
 
-    def _validate_chars(self, sub: ImageSubtitle, sub_idx: int) -> list[str]:
+    def _validate_chars(self, cursor: CharCursor) -> list[str]:
         """Merge bboxes per character and collect validation messages.
 
         Arguments:
-            sub: subtitle to validate
-            sub_idx: subtitle index for logging
+            cursor: character positions and matched groups for this subtitle
         Returns:
             validation messages
         """
         messages = []
 
-        cursor = CharCursor(sub=sub, sub_idx=sub_idx)
-        while cursor.char_idx < len(sub.text_with_newline):
+        while cursor.char_idx < len(cursor.text):
             # No validation to perform for whitespace
             if cursor.char in WHITESPACE_CHARS or cursor.char == "\n":
                 cursor.advance(n_chars=1, n_bboxes=0)
@@ -295,13 +409,14 @@ class ValidationManager:
         Returns:
             whether a match was found
         """
-        for n_chars in self.char_grp_dims_by_n.keys():
-            if cursor.char_idx + n_chars > len(cursor.sub.text_with_newline):
+        dims = get_dims_tuple(cursor.bboxes[cursor.bbox_idx])
+        fuzzy_match = None
+        for n_chars in sorted(self.char_grp_dims_by_n, reverse=True):
+            if cursor.char_idx + n_chars > len(cursor.text):
                 continue
             char_grp = cursor.char_grp(n_chars)
             if any(c in WHITESPACE_CHARS for c in char_grp) or "\n" in char_grp:
                 continue
-            dims = get_dims_tuple(cursor.bboxes[cursor.bbox_idx])
             ok_dims = self.char_grp_dims_by_n[n_chars].get(char_grp, set())
 
             # Exact match
@@ -309,13 +424,16 @@ class ValidationManager:
                 cursor.advance(n_chars=n_chars, n_bboxes=1)
                 return True
 
-            # Fuzzy match
-            for ok_dim in ok_dims:
-                if are_dims_within_tolerance(dims, ok_dim):
-                    self._update_char_grp_dims(char_grp, dims)
-                    cursor.advance(n_chars=n_chars, n_bboxes=1)
-                    return True
-        return False
+            # Prefer exact matches to a similar shape for a prefix
+            if fuzzy_match is None and any(
+                are_dims_within_tolerance(dims, ok_dim) for ok_dim in ok_dims
+            ):
+                fuzzy_match = char_grp
+        if fuzzy_match is None:
+            return False
+        self.update_char_grp_dims(fuzzy_match, dims)
+        cursor.advance(n_chars=len(fuzzy_match), n_bboxes=1)
+        return True
 
     def match_char_dims(self, cursor: CharCursor) -> bool:
         """Match each box and internal gap against approved character dimensions.
@@ -325,24 +443,32 @@ class ValidationManager:
         Returns:
             whether a match was found
         """
-        for n_bboxes in self.char_dims_by_n.keys():
-            if cursor.bbox_idx + n_bboxes > len(cursor.bboxes):
-                break
+        # Keep the shortest exact match unless the image shows a detached stroke tip
+        has_tip = _has_trailing_stroke_tip(cursor)
+        fuzzy_match = None
+        for n_bboxes in sorted(self.char_dims_by_n, reverse=has_tip):
+            ok_dims = self.char_dims_by_n[n_bboxes].get(cursor.char)
+            if not ok_dims or cursor.bbox_idx + n_bboxes > len(cursor.bboxes):
+                continue
             bbox_grp = cursor.bbox_grp(n_bboxes)
             dims = get_dims_tuple(bbox_grp)
-            ok_dims = self.char_dims_by_n[n_bboxes].get(cursor.char, set())
+            if dims in ok_dims:
+                break
+            if fuzzy_match is None and can_auto_approve_char_dims(dims, ok_dims):
+                fuzzy_match = bbox_grp, dims
+        else:
+            if fuzzy_match is None:
+                return False
+            bbox_grp, dims = fuzzy_match
+            if len(bbox_grp) == 1 and has_tip:
+                return False
+            self.update_char_dims(cursor.char, dims)
 
-            if dims not in ok_dims:
-                if not can_auto_approve_char_dims(dims, ok_dims):
-                    continue
-                self.update_char_dims(cursor.char, dims)
-
-            cursor.bboxes[cursor.bbox_idx : cursor.bbox_idx + n_bboxes] = [
-                get_merged_bbox(bbox_grp)
-            ]
-            cursor.advance(n_chars=1, n_bboxes=1)
-            return True
-        return False
+        cursor.bboxes[cursor.bbox_idx : cursor.bbox_idx + len(bbox_grp)] = [
+            get_merged_bbox(bbox_grp)
+        ]
+        cursor.advance(n_chars=1, n_bboxes=1)
+        return True
 
     def suggest_char_n_bboxes(self, cursor: CharCursor) -> int:
         """Suggest an initial Hanzi selection without approving dimensions.
@@ -352,10 +478,8 @@ class ValidationManager:
         Returns:
             suggested number of bboxes, defaulting to one when uncertain
         """
-        if not RE_HANZI.fullmatch(cursor.char):
-            return 1
         boxes = cursor.bboxes
-        if cursor.bbox_idx >= len(boxes):
+        if cursor.bbox_idx >= len(boxes) or not RE_HANZI.fullmatch(cursor.char):
             return 1
 
         # Estimate this subtitle's font size and the current character's width
@@ -380,7 +504,11 @@ class ValidationManager:
             if full_widths:
                 target_width = median(full_widths)
         first = boxes[cursor.bbox_idx]
-        if target_width <= 0 or first.width >= 0.85 * target_width:
+        if target_width <= 0:
+            return 1
+        if first.width >= 0.85 * target_width:
+            if _has_trailing_stroke_tip(cursor):
+                return 2
             return 1
 
         # Consider only nearby components on the same line, within one glyph
@@ -389,37 +517,29 @@ class ValidationManager:
         max_count = min(MAX_CHAR_DIM_BBOXES, len(boxes) - cursor.bbox_idx)
         merged = first
         for count in range(2, max_count + 1):
-            previous = boxes[cursor.bbox_idx + count - 2]
             following = boxes[cursor.bbox_idx + count - 1]
-            gap = following.x1 - previous.x2
-            if gap < 0 or gap > max(2, 0.15 * font_height):
+            if following.x2 - first.x1 > 1.25 * target_width:
                 break
-            if following.y1 >= merged.y2 or following.y2 <= merged.y1:
+            if not _can_extend_hanzi(cursor.sub, merged, following, font_height):
                 break
             merged = get_merged_bbox([merged, following])
-            if merged.width > 1.25 * target_width:
-                break
             distance = abs(merged.width - target_width)
             if distance <= 0.25 * target_width and distance < best_distance:
                 best_count = count
                 best_distance = distance
         return best_count
 
-    def _validate_gaps(  # noqa: PLR0912, PLR0915
-        self, sub: ImageSubtitle, sub_idx: int
-    ) -> list[str]:
+    def _validate_gaps(self, cursor: GapCursor) -> list[str]:  # noqa: PLR0912, PLR0915
         """Validate gaps between bboxes and collect validation messages.
 
         Arguments:
-            sub: subtitle to validate
-            sub_idx: subtitle index for logging
+            cursor: adjacent boxes and the groups found by the character scan
         Returns:
             validation messages
         """
         messages = []
 
-        cursor = GapCursor(sub=sub, sub_idx=sub_idx)
-        while cursor.char_1_idx < len(sub.text_with_newline) - 1:
+        while cursor.char_1_idx < len(cursor.text) - 1:
             prepared = cursor.prepare_gap()
             if prepared is None:
                 if cursor.bbox_1_idx >= len(cursor.bboxes) and cursor.char_1:
@@ -434,20 +554,6 @@ class ValidationManager:
                     )
                 break
             bbox_1, bbox_2 = prepared
-
-            # If char 1 and char 2 and bbox_1 are all together, obviously adjacent
-            if len(cursor.gap_chars) == 0:
-                char_grp = f"{cursor.char_1}{cursor.char_2}"
-                dims = get_dims_tuple(bbox_1)
-                ok_dims = self.char_grp_dims_by_n.get(2, {}).get(char_grp, set())
-                if dims in ok_dims:
-                    logger.debug(
-                        f"|{cursor.char_1_idx}|{cursor.char_2_idx}|"
-                        f"{cursor.bbox_1_idx}| -> |"
-                        f"{cursor.char_1}|{cursor.char_2}|group|"
-                    )
-                    cursor.char_1_idx += 1
-                    continue
 
             # get gap
             cursor.gap = bbox_2.x1 - bbox_1.x2
@@ -565,13 +671,7 @@ class ValidationManager:
             f"{cursor.intro_msg} | {cursor.gap_msg} | corrected gap text from "
             f"'{cursor.gap_chars_escaped}' to '{replacement_escaped}'"
         )
-        text = cursor.sub.text_with_newline
-        start_idx = cursor.char_1_idx + 1
-        end_idx = cursor.char_2_idx
-        updated_text = f"{text[:start_idx]}{replacement}{text[end_idx:]}"
-        cursor.sub.text = updated_text.replace("\n", "\\N")
-        cursor.char_2_idx = start_idx + len(replacement)
-        cursor.gap_chars = replacement
+        cursor.replace_gap(replacement)
 
     def update_char_dims(self, char: str, dims: tuple[int, ...]):
         """Update char dims and save.
@@ -585,6 +685,8 @@ class ValidationManager:
         if dims in dims_set:
             return
         dims_set.add(dims)
+        if self._recording is not None:
+            self._recording.dimensions.append((char, dims))
         self._training_revision += 1
         self._character_revisions[char] = self._training_revision
         logger.info(f"Added ({char}, {dims})")
@@ -595,18 +697,24 @@ class ValidationManager:
             output_char_dims.setdefault(char, set()).add(dims)
         save_char_dims(output_char_dims, self._char_dims_path(n))
 
-    def _update_char_grp_dims(self, group: str, dims: tuple[int, ...]):
-        """Update char group dims and save.
+    def update_char_grp_dims(self, group: str, dims: tuple[int, ...]):
+        """Save the dimensions of a single box shared by adjacent characters.
 
         Arguments:
-            group: Group of characters
-            dims: Dimensions including width and height
+            group: adjacent characters sharing the box
+            dims: width and height of the box
+        Raises:
+            ValueError: if the selection is not one box and multiple adjacent characters
         """
+        if len(group) < 2 or any(char.isspace() for char in group) or len(dims) != 2:
+            raise ValueError("Select one box and at least two adjacent characters.")
         n = len(group)
         dims_set = self.char_grp_dims_by_n.setdefault(n, {}).setdefault(group, set())
         if dims in dims_set:
             return
         dims_set.add(dims)
+        if self._recording is not None:
+            self._recording.dimensions.append((group, dims))
         self._training_revision += 1
         self._character_revisions[group[0]] = self._training_revision
         if n == 2:
@@ -631,6 +739,10 @@ class ValidationManager:
         previous_cutoffs = self.char_pair_gaps.get(char_pair)
         if previous_cutoffs == cutoffs:
             return
+        if self._recording is not None:
+            self._recording.gaps.setdefault(
+                char_pair, (previous_cutoffs, self.user_char_pair_gaps.get(char_pair))
+            )
         if cutoffs == get_default_char_pair_cutoffs(*char_pair):
             self.char_pair_gaps[char_pair] = cutoffs
             if previous_cutoffs is None:
@@ -696,3 +808,69 @@ class ValidationManager:
         # Otherwise write to runtime data
         self.validation_data_dir_path.mkdir(parents=True, exist_ok=True)
         return self.validation_data_dir_path
+
+
+def _can_extend_hanzi(
+    sub: ImageSubtitle, left: Bbox, right: Bbox, font_height: int
+) -> bool:
+    """Check whether the next box could be another part of this Hanzi.
+
+    Arguments:
+        sub: subtitle containing the original image
+        left: combined boxes selected so far
+        right: next candidate box
+        font_height: estimated character height in pixels
+    Returns:
+        whether the boxes are close or joined by a faint stroke
+    """
+    gap = right.x1 - left.x2
+    top = min(left.y1, right.y1)
+    bottom = max(left.y2, right.y2)
+    if gap < 0 or bottom - top > 1.25 * font_height:
+        return False
+
+    # Ends are exclusive, so a detached stroke tip can touch the next row
+    if (
+        gap <= max(2, 0.15 * font_height)
+        and right.y1 <= left.y2
+        and left.y1 <= right.y2
+    ):
+        return True
+
+    # A thin stroke can miss the fill mask, leaving only its tips and intersections
+    grayscale, alpha = get_grayscale_and_alpha_arrs(sub.img)
+    fill, outline = get_fill_and_outline_colors(grayscale, alpha)
+    region = (slice(top, bottom), slice(left.x2, right.x1))
+    shades = grayscale[region]
+    if not shades.size or shades.shape[1] != gap:
+        return False
+    faint = (alpha[region] > 0) & (shades > (fill + outline) / 2) & (shades < fill)
+    return bool(faint.any(axis=0).all())
+
+
+def _has_trailing_stroke_tip(cursor: CharCursor) -> bool:
+    """Check whether a tiny box continues a Hanzi stroke across a faint gap.
+
+    Arguments:
+        cursor: current character and unmerged boxes
+    Returns:
+        whether a visible stroke connects the two boxes on the same row
+    """
+    boxes = cursor.bbox_grp(2)
+    if len(boxes) != 2 or not RE_HANZI.fullmatch(cursor.char):
+        return False
+    body, tip = boxes
+    gap = tip.x1 - body.x2
+    if not 0 < gap <= 2 or max(tip.width, tip.height) > 0.15 * body.height:
+        return False
+    top = max(body.y1, tip.y1)
+    bottom = min(body.y2, tip.y2)
+    if top >= bottom:
+        return False
+
+    # Include one column of each box to distinguish a stroke from nearby punctuation
+    grayscale, alpha = get_grayscale_and_alpha_arrs(cursor.sub.img)
+    fill, outline = get_fill_and_outline_colors(grayscale, alpha)
+    region = (slice(top, bottom), slice(body.x2 - 1, tip.x1 + 1))
+    visible = (alpha[region] > 0) & (grayscale[region] > (fill + outline) / 2)
+    return visible.shape[1] == gap + 2 and bool(visible.all(axis=1).any())

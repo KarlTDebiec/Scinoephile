@@ -2732,7 +2732,7 @@
   {
     "query": {
       "one": "- Fai!\n- Present!",
-      "two": "- Fai!{\\i1}-{\\i0}Present!"
+      "two": "- Fai! {\\i1}-{\\i0} Present!"
     },
     "answer": {
       "output": "- Fai!\n- Present!",
@@ -2744,7 +2744,7 @@
   {
     "query": {
       "one": "- Darby!\n- Present!",
-      "two": "- Darby!{\\i1}-{\\i0}Present!"
+      "two": "- Darby! {\\i1}-{\\i0} Present!"
     },
     "answer": {
       "output": "- Darby!\n- Present!",
@@ -2756,7 +2756,7 @@
   {
     "query": {
       "one": "- May!\n- Present!",
-      "two": "- May!{\\i1}-{\\i0}Present!"
+      "two": "- May! {\\i1}-{\\i0} Present!"
     },
     "answer": {
       "output": "- May!\n- Present!",
@@ -2768,7 +2768,7 @@
   {
     "query": {
       "one": "- McMug!\n- Present!",
-      "two": "- McMug!{\\i1}-{\\i0}Present!"
+      "two": "- McMug! {\\i1}-{\\i0} Present!"
     },
     "answer": {
       "output": "- McMug!\n- Present!",
@@ -2780,7 +2780,7 @@
   {
     "query": {
       "one": "- Yes…\n- Is that right?",
-      "two": "- Yes…{\\i1}-{\\i0}Is that right?"
+      "two": "- Yes… {\\i1}-{\\i0} Is that right?"
     },
     "answer": {
       "output": "- Yes…\n- Is that right?",
@@ -2792,7 +2792,7 @@
   {
     "query": {
       "one": "- Goodnight, mother!\n- Goodnight!",
-      "two": "- Goodnight, mother!{\\i1}-{\\i0}Goodnight!"
+      "two": "- Goodnight, mother! {\\i1}-{\\i0} Goodnight!"
     },
     "answer": {
       "output": "- Goodnight, mother!\n- Goodnight!",

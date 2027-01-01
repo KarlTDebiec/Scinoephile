@@ -31,19 +31,22 @@ from .filters import AuditFilters
 from .project_files import (
     backup_review_files,
     get_file_hashes,
-    lock_review_files,
     render_review_srt,
     write_files,
 )
 from .proofreading_decisions import ProofreadingDecisions
 from .rows import AuditRow, AuditStatus, build_audit_rows
+from .source_images import SourceImages
 from .verification import get_verification_selection
 
 __all__ = ["ReviewAuditProject"]
 
+# Sessions in this process share a lock only when editing the same output
+_project_locks: dict[Path, RLock] = {}
+
 
 class ReviewAuditProject:
-    """Edit one subtitle language while preserving the original transcription."""
+    """Edit one subtitle language and distinguish OCR fixes from proofreading."""
 
     def __init__(
         self,
@@ -59,7 +62,7 @@ class ReviewAuditProject:
         Initialize either missing case file as an empty JSON array.
 
         Arguments:
-            infile_path: immutable original subtitles
+            infile_path: original subtitles updated only by explicit source edits
             outfile_path: generated proofread subtitles
             proofreading_json_path: proofreading test-case file
             audit_json_path: audit test-case file
@@ -68,7 +71,6 @@ class ReviewAuditProject:
         Raises:
             ScinoephileError: if files, paths, or review decisions are invalid
         """
-        self._lock = RLock()
         self._auditing_running = False
         self._proofreading_running = False
         try:
@@ -82,23 +84,18 @@ class ReviewAuditProject:
             self.audit_json_path = val_output_path(
                 audit_json_path, exist_ok=True, create=False
             )
-            self._lock_path = self.outfile_path.with_name(
-                f".{self.outfile_path.stem}.audit.lock"
-            )
             paths = [
                 self.infile_path,
                 self.outfile_path,
                 self.proofreading_json_path,
                 self.audit_json_path,
-                self._lock_path,
             ]
             if len(set(paths)) != len(paths):
-                raise ValueError(
-                    "Input, output, test-case JSON, and lock paths must differ"
-                )
+                raise ValueError("Input, output, and test-case JSON paths must differ")
             if self.outfile_path.suffix.lower() != ".srt":
                 raise ValueError("The edited subtitle output must be an SRT file")
-            with lock_review_files(self._lock_path):
+            self._lock = _project_locks.setdefault(self.outfile_path, RLock())
+            with self._lock:
                 self._load_project(language)
         except (OSError, ValueError) as exc:
             raise ScinoephileError(f"Unable to open review editor: {exc}") from exc
@@ -146,7 +143,7 @@ class ReviewAuditProject:
         Raises:
             ValueError: if output is absent, a worker is active, or no rows qualify
         """
-        with self._lock, lock_review_files(self._lock_path):
+        with self._lock:
             if self._auditing_running or self._proofreading_running:
                 raise ValueError("Wait for the current operation to finish")
             if not self.outfile_path.exists():
@@ -174,7 +171,7 @@ class ReviewAuditProject:
         Raises:
             ValueError: if another run or an external edit conflicts
         """
-        with self._lock, lock_review_files(self._lock_path):
+        with self._lock:
             if self._proofreading_running or self._auditing_running:
                 raise ValueError("A proofreading or audit run is already running")
             if self.outfile_path.exists() and not rerun:
@@ -212,7 +209,7 @@ class ReviewAuditProject:
             ValueError: if the case or reservation does not match the current block
             ScinoephileError: if the case cannot be persisted
         """
-        with self._lock, lock_review_files(self._lock_path):
+        with self._lock:
             if not self._auditing_running:
                 raise ValueError("No audit run is active")
             self._check_file_hashes()
@@ -247,7 +244,7 @@ class ReviewAuditProject:
             ValueError: if the reservation is stale or revisions cannot be saved as SRT
             ScinoephileError: if publishing the output fails
         """
-        with self._lock, lock_review_files(self._lock_path):
+        with self._lock:
             if not self._proofreading_running:
                 raise ValueError("No proofreading run is active")
             self._check_file_hashes()
@@ -311,6 +308,7 @@ class ReviewAuditProject:
         verified: bool,
         version: int,
         proofreading_verified: bool | None = None,
+        original: str | None = None,
     ) -> set[str]:
         """Save proofreading and audit edits with independent case verification.
 
@@ -323,6 +321,7 @@ class ReviewAuditProject:
             verified: whether the complete audit answer was checked
             version: rendered row version, rejecting stale forms
             proofreading_verified: optional approval of the proofreading answer
+            original: optional corrected transcription for this occurrence
         Returns:
             source keys whose forms need updating
         Raises:
@@ -330,7 +329,7 @@ class ReviewAuditProject:
             ValueError: if an edit or verification is invalid or stale
             ScinoephileError: if saving files fails
         """
-        with self._lock, lock_review_files(self._lock_path):
+        with self._lock:
             current = next((row for row in self._rows if row.key == key), None)
             if current is None:
                 raise KeyError(key)
@@ -344,6 +343,7 @@ class ReviewAuditProject:
                 )
             draft = build_review_edit(
                 current,
+                original=original,
                 reviewed=reviewed,
                 review_note=review_note,
                 notes=notes,
@@ -364,6 +364,10 @@ class ReviewAuditProject:
                 self._save_audit_cases(cases, rows, writes)
             except OSError as exc:
                 raise ScinoephileError(f"Unable to save review edits: {exc}") from exc
+            if current.original != draft.original:
+                self.original.events[current.index - 1].text = draft.original.replace(
+                    "\n", "\\N"
+                )
             self.decisions = decisions
             return changed
 
@@ -383,7 +387,7 @@ class ReviewAuditProject:
             ValueError: if output is absent, work is active, or the selection changed
             ScinoephileError: if verification cannot be persisted
         """
-        with self._lock, lock_review_files(self._lock_path):
+        with self._lock:
             if not self.outfile_path.exists():
                 raise ValueError("Run proofreading before verifying subtitles")
             if self._proofreading_running or self._auditing_running:
@@ -425,10 +429,7 @@ class ReviewAuditProject:
         Raises:
             ValueError: if project files changed externally
         """
-        if (
-            get_file_hashes(self.infile_path) != (self._source_hash,)
-            or self._output_file_hashes() != self._saved_output_file_hashes
-        ):
+        if self._project_file_hashes() != self._saved_file_hashes:
             raise ValueError(
                 "A subtitle or JSON file changed outside this session. "
                 "Restart before saving."
@@ -443,6 +444,7 @@ class ReviewAuditProject:
         Raises:
             ValueError: if the language or saved case files are invalid
         """
+        # Keep row identities stable across source edits within this session
         self._source_hash = sha256(self.infile_path.read_bytes()).digest()
         self.original = Series.load(
             self.infile_path, encoding="utf-8-sig", format_="srt"
@@ -460,6 +462,7 @@ class ReviewAuditProject:
         if resolved is None or resolved not in DEFAULT_PROMPTS:
             raise ValueError("Specify a supported proofreading language")
         self.language = resolved
+        self.images = SourceImages(self.infile_path, self.original)
 
         self.decisions = ProofreadingDecisions(
             self.original, self.language, self.proofreading_json_path
@@ -492,17 +495,7 @@ class ReviewAuditProject:
         write_files(writes)
         self._rows = rows
         self._audit_cases = cases
-        self._saved_output_file_hashes = self._output_file_hashes()
-
-    def _output_file_hashes(self) -> tuple[bytes | None, ...]:
-        """Hash the project's writable files.
-
-        Returns:
-            hashes for the output SRT, proofreading JSON, and audit JSON
-        """
-        return get_file_hashes(
-            self.outfile_path, self.proofreading_json_path, self.audit_json_path
-        )
+        self._saved_file_hashes = self._project_file_hashes()
 
     def _prepare_save(
         self, current: AuditRow, draft: AuditRow, proofreading_verified: bool | None
@@ -516,7 +509,8 @@ class ReviewAuditProject:
         Returns:
             candidate rows, decisions, and file writes
         """
-        text_changed = (draft.reviewed, draft.review_note) != (
+        original_changed = draft.original != current.original
+        text_changed = original_changed or (draft.reviewed, draft.review_note) != (
             current.reviewed,
             current.review_note,
         )
@@ -526,9 +520,17 @@ class ReviewAuditProject:
         )
         rows = self._rows.copy()
         decisions = self.decisions
-        writes = {}
+        writes: dict[Path, str] = {}
         if text_changed:
             rows, decisions = prepare_proofreading_edit(rows, draft, decisions)
+        if original_changed:
+            writes[self.infile_path] = render_review_srt(
+                self.original, rows, original=True
+            )
+            if self.images.index_path is not None:
+                writes[self.images.index_path] = self.images.edited_index(
+                    current, draft
+                )
         if verification_changed:
             assert proofreading_verified is not None
             if not text_changed:
@@ -546,6 +548,22 @@ class ReviewAuditProject:
                 serialize_test_cases(decisions.cases, ReviewManager) + "\n"
             )
         return rows, decisions, writes
+
+    def _project_file_hashes(self) -> tuple[bytes | None, ...]:
+        """Hash all files that can be edited in this project.
+
+        Returns:
+            hashes of the source, proofread output, decision logs and linked index
+        """
+        paths = [
+            self.infile_path,
+            self.outfile_path,
+            self.proofreading_json_path,
+            self.audit_json_path,
+        ]
+        if self.images.index_path is not None:
+            paths.append(self.images.index_path)
+        return get_file_hashes(*paths)
 
     def _save_audit_cases(
         self,
@@ -572,7 +590,7 @@ class ReviewAuditProject:
         write_files(writes)
         self._rows = rows
         self._audit_cases = cases
-        self._saved_output_file_hashes = self._output_file_hashes()
+        self._saved_file_hashes = self._project_file_hashes()
 
     def _update_edited_blocks(
         self, rows: list[AuditRow], current: AuditRow, draft: AuditRow
@@ -592,7 +610,8 @@ class ReviewAuditProject:
         changed_blocks = {
             row.block_number
             for old, row in zip(self._rows, rows, strict=True)
-            if (old.reviewed, old.review_note) != (row.reviewed, row.review_note)
+            if (old.original, old.reviewed, old.review_note)
+            != (row.original, row.reviewed, row.review_note)
         }
         for number in changed_blocks:
             first, last = self._block_ranges[number - 1]

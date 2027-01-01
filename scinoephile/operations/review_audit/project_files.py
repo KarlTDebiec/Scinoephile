@@ -1,12 +1,9 @@
 #  Copyright 2017-2026 Karl T Debiec. All rights reserved. This software may be modified
 #  and distributed under the terms of the BSD license. See the LICENSE file for details.
-"""File I/O, locking, and coordinated writes for a review audit project."""
+"""File I/O and coordinated writes for a review audit project."""
 
 from __future__ import annotations
 
-import sys
-from collections.abc import Generator
-from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from hashlib import sha256
 from os import fsync
@@ -15,24 +12,12 @@ from shutil import copy2
 from tempfile import NamedTemporaryFile
 
 from scinoephile.common.file import create_temp_directory, open_atomic_text_file
-from scinoephile.core import ScinoephileError
 from scinoephile.core.subtitles import Series
 
 from .exceptions import InvalidReviewSubtitleError
 from .rows import AuditRow
 
-if sys.platform == "win32":
-    import msvcrt
-else:
-    import fcntl
-
-__all__ = [
-    "backup_review_files",
-    "get_file_hashes",
-    "lock_review_files",
-    "render_review_srt",
-    "write_files",
-]
+__all__ = ["backup_review_files", "get_file_hashes", "render_review_srt", "write_files"]
 
 
 def backup_review_files(
@@ -75,53 +60,30 @@ def get_file_hashes(*file_paths: Path) -> tuple[bytes | None, ...]:
     return tuple(hashes)
 
 
-@contextmanager
-def lock_review_files(lock_path: Path) -> Generator[None]:
-    """Lock a review project across processes while loading or committing files.
-
-    The lock file stays in place so waiting sessions share the same file.
-
-    Arguments:
-        lock_path: lock file beside the proofread subtitle output
-    Yields:
-        control while holding the exclusive project lock
-    Raises:
-        ScinoephileError: if the lock cannot be acquired
-    """
-    with ExitStack() as stack:
-        try:
-            lock_path.parent.mkdir(parents=True, exist_ok=True)
-            handle = stack.enter_context(lock_path.open("a+b"))
-            if sys.platform == "win32":
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-            else:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        except OSError as exc:
-            raise ScinoephileError(
-                f"Unable to lock review project {lock_path}: {exc}"
-            ) from exc
-        yield
-
-
-def render_review_srt(source: Series, rows: list[AuditRow]) -> str:
+def render_review_srt(
+    source: Series, rows: list[AuditRow], *, original: bool = False
+) -> str:
     """Render edited subtitles as SRT and check that text and timing survive.
 
     Arguments:
         source: original subtitles
         rows: edited subtitles in source order
+        original: render the corrected source transcription
     Returns:
         SRT text with the edited subtitles
     Raises:
         InvalidReviewSubtitleError: if writing SRT would change text or timing
     """
     output = deepcopy(source)
-    for subtitle, row in zip(output, rows, strict=True):
-        subtitle.text = row.reviewed.replace("\n", "\\N")
+    texts = [row.reviewed for row in rows]
+    if original:
+        texts = [row.original for row in rows]
+    for subtitle, text in zip(output, texts, strict=True):
+        subtitle.text = text.replace("\n", "\\N")
     content = output.to_string("srt")
     reloaded = Series.from_string(content, format_="srt")
     if [(s.start, s.end, s.text_with_newline) for s in reloaded] != [
-        (row.start, row.end, row.reviewed) for row in rows
+        (row.start, row.end, text) for row, text in zip(rows, texts, strict=True)
     ]:
         raise InvalidReviewSubtitleError(
             "Subtitle text cannot be saved unchanged in SRT. "

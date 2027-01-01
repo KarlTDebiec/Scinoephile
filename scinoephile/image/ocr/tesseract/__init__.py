@@ -14,6 +14,7 @@ from typing import Unpack, cast
 
 from scinoephile.core import ScinoephileError
 from scinoephile.core.subtitles import Series, Subtitle
+from scinoephile.core.text import normalize_srt_italics
 from scinoephile.image.subtitles import ImageSeries, ImageSubtitle
 
 from .cache import TesseractCache
@@ -54,7 +55,9 @@ def ocr_image_series_with_tesseract(
                 f"OCRing subtitle {subtitle_idx}/{subtitle_count} with Tesseract"
             )
             image_subtitle = cast(ImageSubtitle, subtitle)
-            text = tesseract_recognizer.recognize_image(image_subtitle.img)
+            text = normalize_srt_italics(
+                tesseract_recognizer.recognize_image(image_subtitle.img)
+            )
             events.append(
                 Subtitle(start=image_subtitle.start, end=image_subtitle.end, text=text)
             )

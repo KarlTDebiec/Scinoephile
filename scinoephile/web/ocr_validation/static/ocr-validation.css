@@ -1,6 +1,10 @@
+/* Let the title scroll away while the controls stay within reach. */
+#workspace > h1 { font-size: 1.25rem; }
+#workspace > header { top: 0; box-shadow: none; }
+
 /* Validation status and empty results */
 #messages:empty { display: none; }
-#workspace:not(:has(.subtitle-block)) .ocr-operations { display: none; }
+#workspace:not(:has(.subtitle-block, #ocr-history button:enabled)) .ocr-operations { display: none; }
 .ocr-rows:has(.subtitle-block, #load-more[hx-get]) > .empty { display: none; }
 
 .ocr-row-status {
@@ -10,6 +14,22 @@
   &.error { color: var(--error); }
 }
 
+/* Match the shared toolbar's square icon buttons and field height. */
+#ocr-history {
+  display: flex;
+  gap: .5rem;
+
+  & button {
+    display: inline-grid;
+    place-items: center;
+    width: 2.5rem;
+    height: 2.5rem;
+    padding: .25rem;
+
+    &:disabled { opacity: .4; cursor: default; }
+  }
+}
+
 /* Editable subtitle appearance controls */
 .ocr-appearance:not([hidden]) {
   display: flex;
@@ -17,7 +37,7 @@
   gap: .5rem 1rem;
 
   & label { display: inline-flex; align-items: center; gap: .4rem; }
-  & input { width: 4.5rem; }
+  & input { width: 4.5rem; height: 2.5rem; }
 }
 
 /* Source image and box outlines at the same scale */
@@ -27,13 +47,9 @@
   position: relative;
   width: min(100%, var(--image-width));
   margin: 0 auto;
-  background: var(--background);
   & img {
     display: block;
     width: 100%;
-    height: auto;
-    image-rendering: pixelated;
-    @media (prefers-color-scheme: dark) { filter: invert(1); }
   }
 }
 .ocr-boxes {
@@ -50,8 +66,24 @@
 /* Match the text editor to the image's size and glyph appearance */
 .subtitle-frame form {
   margin-top: .5rem;
+  position: relative;
 
-  & textarea {
+  & textarea.ocr-italic { font-style: italic; }
+
+  /* Mixed runs share the native field's geometry until it receives focus. */
+  & .ocr-runs {
+    box-sizing: border-box;
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    white-space: pre;
+    pointer-events: none;
+    border: 1px solid transparent;
+  }
+  & textarea:focus + .ocr-runs { display: none; }
+  & textarea:not(:focus):has(+ .ocr-runs) { opacity: 0; }
+
+  & textarea, & .ocr-runs {
     --outline: var(--glyph-edge);
     --font-size: var(--ocr-font-size-px, var(--glyph-native-size));
     --font-scale: calc(var(--font-size) / var(--glyph-native-size));
@@ -105,16 +137,27 @@
     & strong { margin-inline-end: .25rem; }
     & small { font-size: inherit; }
   }
-  & > div {
+  & .selection-counts {
     grid-column: 2;
     display: flex;
+    flex-wrap: wrap;
     justify-content: center;
-    gap: .4rem;
-    & button { min-width: 0; }
+    gap: .4rem 1rem;
   }
-  & > button { grid-column: 3; justify-self: end; }
-  @container (width < 25rem) {
-    & > div { grid-column: 1 / -1; grid-row: 1; }
+  & .selection-count {
+    display: inline-flex;
+    align-items: center;
+    gap: .45rem;
+    font-variant-numeric: tabular-nums;
+    & button {
+      min-width: 2rem;
+      padding-inline: .4rem;
+      font-weight: 600;
+    }
+  }
+  & > button { grid-column: 3; justify-self: end; overflow-wrap: anywhere; }
+  @container (width < 34rem) {
+    & .selection-counts { grid-column: 1 / -1; grid-row: 1; }
     & .ocr-character { grid-column: 1 / 3; grid-row: 2; }
     & > button { grid-row: 2; }
   }
@@ -253,7 +296,10 @@
     margin-inline: auto;
     text-align: center;
 
-    & .number-line-scroll { padding-inline: 2rem; }
+    & .number-line-scroll {
+      padding-inline: max(2rem, .5rem + 1.3rem * var(--label-length));
+      padding-block-end: .4rem;
+    }
   }
   & .spacing-key {
     display: flex;

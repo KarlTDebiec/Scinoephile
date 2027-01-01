@@ -22,6 +22,7 @@ from scinoephile.core import Language, ScinoephileError
 from scinoephile.core.dependencies.web import import_werkzeug_serving
 from scinoephile.core.llms.utils import load_test_cases_from_json
 from scinoephile.core.subtitles import Series
+from scinoephile.image.subtitles import ImageSeries
 from scinoephile.lang.review.standard import DEFAULT_PROMPTS
 from scinoephile.llms.review import ReviewManager
 from scinoephile.operations.review_audit.filters import AuditFilters
@@ -152,6 +153,185 @@ def test_edit_updates_native_answers_and_survives_restart(tmp_path: Path):
     assert cases[0].answer.revisions[0].text == "Hello there."
 
 
+def test_original_correction_saves_source_and_index(tmp_path: Path):
+    """Fix OCR from the changed filter and reopen both source and proofread files.
+
+    Arguments:
+        tmp_path: temporary project directory
+    """
+    audit = _make_project(tmp_path)
+    image_dir_path = tmp_path / "image"
+    image_dir_path.mkdir()
+    index_path = image_dir_path / "index.html"
+    index_path.write_text(
+        "\n".join(
+            ImageSeries.format_html_entry(
+                index=row.index,
+                start=row.start,
+                end=row.end,
+                image_name=f"{row.index:04d}.png",
+                text=row.original,
+            )
+            for row in audit.rows()
+        ),
+        encoding="utf-8",
+    )
+    png_path = image_dir_path / "0001.png"
+    png_path.write_bytes(b"first image")
+    audit = _materialize_output(audit)
+    row, other = audit.rows()
+    client = create_app(audit).test_client()
+    html = client.get("/?proofreading=changed").get_data(as_text=True)
+    assert html.index("Show source images") < html.index(">Proofread</button>")
+    assert 'name="original"' in html and 'name="reviewed"' in html
+    assert 'src="/images/1.png"' in html
+    assert client.get("/images/1.png").data == png_path.read_bytes()
+    assert client.get("/images/2.png").status_code == 404
+    assert client.get("/images/0.png").status_code == 404
+    with client.session_transaction() as session:
+        csrf = session["csrf"]
+    data = dict(
+        csrf=csrf,
+        version="0",
+        original="Hallo.",
+        reviewed="Hallo.",
+        review_note=row.review_note,
+        finding="review",
+        notes=row.notes,
+        proofreading_verified="on",
+    )
+    url = f"/rows/{row.key}?proofreading=changed"
+    response = client.post(
+        url, data=data, headers={"HX-Request": "true", "HX-Target": f"sync-{row.key}"}
+    )
+    assert response.status_code == 200
+    assert f'id="row-{row.key}" hx-swap-oob="delete"' in response.get_data(as_text=True)
+    assert client.post(url, data=data).status_code == 409
+    assert audit.rows()[1] == other
+    assert audit.rows()[0].key == row.key
+    restored = ReviewAuditProject(
+        audit.infile_path,
+        audit.outfile_path,
+        language=Language.eng,
+        proofreading_json_path=audit.proofreading_json_path,
+        audit_json_path=audit.audit_json_path,
+    )
+    fixed, untouched = restored.rows()
+    assert fixed.original == fixed.reviewed == "Hallo."
+    assert not fixed.review_note and not fixed.proofreading_verified
+    assert fixed.finding == AuditStatus.unaudited and not fixed.notes
+    assert untouched.finding == AuditStatus.ok
+    assert restored.images.index_path == index_path
+    assert "Hallo." in index_path.read_text(encoding="utf-8")
+    assert png_path.read_bytes() == b"first image"
+    index_path.write_text("external OCR edit", encoding="utf-8")
+    with raises(ValueError, match="outside this session"):
+        restored.save(
+            fixed.key,
+            original="Hello.",
+            reviewed="Hallo.",
+            review_note="Note",
+            finding="unaudited",
+            notes="",
+            verified=False,
+            version=0,
+        )
+
+
+def test_original_edit_rejects_conflicting_blocks(tmp_path: Path):
+    """Reject a new link if it would destroy another block's proofreading.
+
+    Arguments:
+        tmp_path: temporary project directory
+    """
+    audit = _make_project(tmp_path)
+    before = audit.infile_path.read_bytes()
+    first, second = audit.rows()
+    with raises(ValueError, match="identical source blocks"):
+        audit.save(
+            first.key,
+            original=second.original,
+            reviewed=first.reviewed,
+            review_note=first.review_note,
+            notes="",
+            finding="unaudited",
+            verified=False,
+            version=0,
+        )
+    assert audit.rows() == [first, second]
+    assert audit.infile_path.read_bytes() == before
+
+
+def test_original_edit_splits_shared_case(tmp_path: Path):
+    """Keep the other occurrence unchanged when correcting a repeated block.
+
+    Arguments:
+        tmp_path: temporary project directory
+    """
+    audit = _make_linked_project(tmp_path)
+    first, second = audit.rows()
+    assert first.shared_indexes == (1, 2)
+    audit.save(
+        first.key,
+        original=first.reviewed,
+        reviewed=first.reviewed,
+        review_note="",
+        notes="",
+        finding="unaudited",
+        verified=False,
+        version=0,
+    )
+    restored = ReviewAuditProject(
+        audit.infile_path,
+        audit.outfile_path,
+        proofreading_json_path=audit.proofreading_json_path,
+        audit_json_path=audit.audit_json_path,
+        language=Language.eng,
+    )
+    corrected, remaining = restored.rows()
+    assert not corrected.changed and corrected.shared_indexes == (1,)
+    assert remaining.shared_indexes == (2,)
+    assert remaining.original == second.original
+    assert remaining.reviewed == second.reviewed and remaining.review_note == "Model"
+
+
+def test_original_edit_keeps_other_revisions_and_validates_text(tmp_path: Path):
+    """Keep other changes in a block and validate native form and preview input.
+
+    Arguments:
+        tmp_path: temporary project directory
+    """
+    audit = _materialize_output(_make_project(tmp_path, with_json=False))
+    first, second = audit.rows()
+    assert first.block_number == second.block_number
+    audit.save(
+        second.key,
+        reviewed="Second.",
+        review_note="Other revision",
+        finding="unaudited",
+        notes="",
+        verified=False,
+        version=0,
+    )
+    client = create_app(audit).test_client()
+    assert "data-toggle-images" not in client.get("/").get_data(as_text=True)
+    with client.session_transaction() as session:
+        csrf = session["csrf"]
+    data = dict(csrf=csrf, version="0", reviewed="没", original="沒", review_note="OCR")
+    url = f"/rows/{first.key}"
+    preview = client.post(f"{url}/preview", data=data).get_data(as_text=True)
+    assert "沒" in preview and "没" in preview
+    assert audit.rows()[0] == first
+    for bad_text in ("", "  ", "x\n\ny", "x" * 1001, "trailing "):
+        assert client.post(url, data={**data, "original": bad_text}).status_code == 409
+    assert client.post(url, data={**data, "original": "没"}).status_code == 303
+    assert audit.rows()[0].original == audit.rows()[0].reviewed == "没"
+    assert audit.rows()[1].review_note == "Other revision"
+    assert audit.rows()[1].reviewed == "Second."
+    assert client.post(url, data={**data, "version": "1"}).status_code == 303
+    assert audit.rows()[0].original == "沒" and audit.rows()[0].review_note == "OCR"
+
+
 def test_revert_removes_sparse_revision(tmp_path: Path):
     """An edit restoring the original text removes the native sparse revision.
 
@@ -209,6 +389,7 @@ def test_empty_case_files_and_rebuildable_srt(tmp_path: Path):
         language=Language.eng,
     )
     assert reopened.outfile_path.read_bytes() == output
+    assert not list(tmp_path.glob("*.lock"))
     assert reopened.rows()[0].reviewed == "Edited manually."
     assert all(row.proofreading_verified for row in reopened.rows())
     assert not any(row.verified for row in reopened.rows())
@@ -546,6 +727,7 @@ def test_partial_write_failure_restores_existing_files(
         verified=True,
         version=0,
     )
+    before_original = audit.infile_path.read_bytes()
     before_output = audit.outfile_path.read_bytes()
     before_json = audit.proofreading_json_path.read_bytes()
     before_progress = audit.audit_json_path.read_bytes()
@@ -573,6 +755,7 @@ def test_partial_write_failure_restores_existing_files(
         with raises(ScinoephileError, match="JSON write failed"):
             audit.save(
                 row.key,
+                original="Unsaved source.",
                 reviewed="Unsaved text.",
                 review_note="Second",
                 notes="",
@@ -580,6 +763,8 @@ def test_partial_write_failure_restores_existing_files(
                 verified=True,
                 version=1,
             )
+    assert audit.infile_path.read_bytes() == before_original
+    assert audit.original.events[0].text == row.original
     assert audit.outfile_path.read_bytes() == before_output
     assert audit.proofreading_json_path.read_bytes() == before_json
     assert audit.audit_json_path.read_bytes() == before_progress

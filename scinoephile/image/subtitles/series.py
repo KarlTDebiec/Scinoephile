@@ -28,7 +28,10 @@ from scinoephile.common.validation import (
 from scinoephile.core import ScinoephileError
 from scinoephile.core.subtitles import Series, Subtitle
 from scinoephile.image.bboxes import get_bboxes
-from scinoephile.image.colors import get_fill_and_outline_colors_from_hist
+from scinoephile.image.colors import (
+    get_fill_and_outline_colors_from_hist,
+    get_grayscale_and_alpha_arrs,
+)
 from scinoephile.image.drawing import convert_rgba_img_to_la
 
 from .subtitle import ImageSubtitle
@@ -312,18 +315,11 @@ class ImageSeries(Series[ImageSubtitle, "ImageSeries"]):
         ]
 
     def _init_fill_and_outline_colors(self):
-        """Initialize the fill and outline colors used in this series.
-
-        * Uses the most common two colors, which works correctly for tested images.
-        * Tested images used a 16-color palette.
-        """
-        hist = np.zeros(256, dtype=np.uint64)
+        """Estimate editor colors from visible pixels across the series."""
+        hist = np.zeros(256, dtype=np.int64)
         for subtitle in self.events:
-            grayscale = subtitle.arr[:, :, 0]
-            alpha = subtitle.arr[:, :, 1]
-            mask = alpha != 0
-            values = grayscale[mask]
-            np.add.at(hist, values, 1)
+            grayscale, alpha = get_grayscale_and_alpha_arrs(subtitle.img)
+            hist += np.bincount(grayscale[alpha != 0], minlength=256)
 
         fill, outline = get_fill_and_outline_colors_from_hist(hist)
         self._fill_color = fill

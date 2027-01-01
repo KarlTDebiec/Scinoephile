@@ -28,6 +28,59 @@ from test.helpers.ocr_validation import (
 )
 
 
+def test_group_selection_and_spacing(tmp_path: Path, monkeypatch: MonkeyPatch):
+    """Keep a pending group through training and measure its final letter's gap.
+
+    Arguments:
+        tmp_path: temporary directory path
+        monkeypatch: deterministic box detection
+    """
+    images_path = make_ocr_html_dir(tmp_path, text="ffi X")
+    patch_ocr_validation_bboxes(monkeypatch, [Bbox(0, 39, 0, 40), Bbox(58, 84, 0, 40)])
+    session = OcrValidationSession.from_dir_path(
+        images_path, validation_data_dir_path=tmp_path / "validation"
+    )
+    clear_validation_data(session)
+    session.manager.char_dims_by_n[1]["X"] = {(26, 40)}
+    session.manager.char_grp_dims_by_n[2] = {"ff": {(60, 40)}}
+    for action in ("add-char", "remove-char", "add-char"):
+        row = session.resolve_char_concern(0, action=action, n_bboxes=1)
+    assert row.known_char_dims == ((60, 40),)
+    session.manager.update_char_dims("f", (8, 10))
+    session.refresh_concerns()
+    row = session.resolve_char_concern(0, action="add-char", n_bboxes=1)
+    assert isinstance(row.concern, CharDimsConcern)
+    assert row.concern.char == "ffi"
+    assert not row.concern.can_expand
+    assert not row.concern.can_add_char
+    row = session.resolve_char_concern(0, action="accept", n_bboxes=1)
+    assert isinstance(row.concern, GapConcern)
+    assert (row.concern.char_1, row.concern.char_2, row.concern.gap) == ("i", "X", 19)
+    assert session.manager.char_grp_dims_by_n[3]["ffi"] == {(39, 40)}
+    session.manager.update_pair_gaps(("i", "X"), (8, 19, 90, 200))
+    session.refresh_concerns()
+    assert session.subtitle_row(0).status == "done"
+
+
+@mark.parametrize("text", ["r", "r y", "r　y", "r\\Ny"])
+def test_group_boundaries(tmp_path: Path, monkeypatch: MonkeyPatch, text: str):
+    """Reject selections beyond the current word or subtitle.
+
+    Arguments:
+        tmp_path: temporary directory path
+        monkeypatch: deterministic box detection
+        text: one letter followed by a boundary
+    """
+    images_path = make_ocr_html_dir(tmp_path, text=text)
+    patch_ocr_validation_bboxes(monkeypatch, [Bbox(0, 15, 0, 32)])
+    session = OcrValidationSession.from_dir_path(
+        images_path, validation_data_dir_path=tmp_path / "validation"
+    )
+    clear_validation_data(session)
+    with raises(ValueError, match="Invalid character"):
+        session.resolve_char_concern(0, action="add-char", n_bboxes=1)
+
+
 def test_session_loads_rows_from_html_index(tmp_path: Path):
     """Test session row loading from an OCR image HTML directory.
 
@@ -343,6 +396,62 @@ def test_hanzi_suggestion_remains_unapproved_and_can_be_adjusted(
     row = session.resolve_char_concern(0, action="accept", n_bboxes=4)
     assert row.concern is None
     assert "怕" in session.manager.char_dims_by_n[4]
+
+
+def test_seven_box_hanzi_selection(tmp_path: Path):
+    """Keep the final stroke tip of 单 separate from the following 眼 on reload.
+
+    Arguments:
+        tmp_path: temporary directory path
+    """
+    html_dir_path = make_ocr_html_dir(tmp_path, text="单眼")
+    cache_dir_path = tmp_path / "cache"
+    image = Image.new("LA", (110, 60), (16, 255))
+    # Faint strokes connect the tips and intersections of the horizontal lines
+    image.paste((194, 255), (0, 39, 50, 40))
+    image.paste((194, 255), (8, 13, 43, 14))
+    for rect in [
+        (0, 40, 2, 41),
+        (8, 13, 10, 36),
+        (14, 3, 20, 12),
+        (23, 14, 26, 54),
+        (28, 3, 37, 14),
+        (39, 12, 43, 35),
+        (45, 37, 50, 40),
+        (59, 5, 75, 50),
+        (80, 4, 108, 52),
+    ]:
+        image.paste((218, 255), rect)
+    image.save(html_dir_path / "0001.png")
+    session = OcrValidationSession.from_dir_path(
+        html_dir_path, validation_data_dir_path=cache_dir_path
+    )
+    clear_validation_data(session)
+
+    row = session.subtitle_row(0)
+    assert isinstance(row.concern, CharDimsConcern)
+    assert row.concern.n_bboxes == 7
+    dims = row.concern.dims
+    row = session.resolve_char_concern(0, action="contract", n_bboxes=7)
+    assert isinstance(row.concern, CharDimsConcern)
+    assert row.concern.n_bboxes == 6
+    row = session.resolve_char_concern(0, action="expand", n_bboxes=6)
+    assert isinstance(row.concern, CharDimsConcern)
+    assert row.concern.n_bboxes == 7
+    assert not (cache_dir_path / "char_dims_7.csv").exists()
+
+    row = session.resolve_char_concern(0, action="accept", n_bboxes=7)
+    assert isinstance(row.concern, CharDimsConcern)
+    assert row.concern.char == "眼"
+    assert row.concern.n_bboxes == 2
+    reopened = OcrValidationSession.from_dir_path(
+        html_dir_path, validation_data_dir_path=cache_dir_path
+    )
+    assert reopened.manager.user_char_dims_by_n[7]["单"] == {dims}
+    reopened.subtitle_row(0)
+    boxes = reopened.series.events[0].bboxes
+    assert boxes is not None
+    assert boxes[0] == Bbox(0, 50, 3, 54)
 
 
 def test_contract_char_dims_reduces_selection(tmp_path: Path, monkeypatch: MonkeyPatch):

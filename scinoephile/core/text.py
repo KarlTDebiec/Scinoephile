@@ -39,6 +39,7 @@ __all__ = [
     "normalize_fullwidth_alphanumerics",
     "normalize_nfkc",
     "normalize_ocr_confusables",
+    "normalize_srt_italics",
     "normalize_text",
     "replace_control_characters",
     "remove_non_punc_and_whitespace",
@@ -414,6 +415,17 @@ def normalize_ocr_confusables(text: str) -> str:
         text with OCR-confusable characters normalized
     """
     return text.translate(_OCR_CONFUSABLES_TO_ASCII)
+
+
+def normalize_srt_italics(text: str) -> str:
+    """Convert SRT italic tags to the ASS overrides used by subtitle events.
+
+    Arguments:
+        text: subtitle text that may contain SRT italics
+    Returns:
+        text with italic tags converted and other angle brackets left intact
+    """
+    return text.replace("<i>", r"{\i1}").replace("</i>", r"{\i0}")
 
 
 def normalize_text(text: str) -> str:

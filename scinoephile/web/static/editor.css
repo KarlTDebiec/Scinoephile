@@ -336,8 +336,18 @@ nav[aria-label="Operations"] {
   @media (width < 38rem) { padding: 0 .5rem .5rem; }
 }
 
+/* Keep transparent subtitle pixels on the theme background in both editors.
+   Invert only the image so the backdrop and OCR boxes retain their colors. */
+.ocr-preview > img, img.source-image {
+  max-width: 100%;
+  height: auto;
+  image-rendering: pixelated;
+  @media (prefers-color-scheme: dark) { filter: invert(1); }
+}
+
 /* Shared subtitle fields and their timed legends */
 .subtitle-row {
+  background: var(--background);
   content-visibility: auto;
   contain-intrinsic-size: auto 14rem;
   min-width: 0;

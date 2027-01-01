@@ -4,7 +4,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections import deque
+from collections.abc import Generator
+from contextlib import contextmanager
+from copy import deepcopy
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Self
 
@@ -24,6 +28,8 @@ from scinoephile.image.ocr.validation.char_pair_gaps import (
     get_default_char_pair_cutoffs,
 )
 from scinoephile.image.ocr.validation.gap_cursor import GapCursor
+from scinoephile.image.ocr.validation.ocr_text import get_ocr_text
+from scinoephile.image.ocr.validation.validation_manager import TrainingChanges
 from scinoephile.image.subtitles import ImageSeries
 
 from .concerns import (
@@ -34,7 +40,12 @@ from .concerns import (
     OcrConcern,
     SubtitleRowView,
 )
-from .html_index import HtmlSubtitleEntry, load_html_entries, update_html_entry_text
+from .html_index import (
+    HtmlSubtitleEntry,
+    load_html_entries,
+    update_html_entry_text,
+    write_html_entries,
+)
 
 __all__ = ["OcrValidationSession"]
 
@@ -56,8 +67,34 @@ class _SubtitleValidationState:
     """Gap validation cursor."""
     char_n_bboxes: int = 1
     """Number of bboxes selected for the current character concern."""
+    n_chars: int = 1
+    """Number of adjacent characters selected for one box."""
     concern: OcrConcern | None = None
     """Current validation concern."""
+
+
+@dataclass
+class _RowSnapshot:
+    """One row's progress, without copying its source image."""
+
+    entry: HtmlSubtitleEntry
+    """Saved text and timing."""
+    boxes: list[Bbox]
+    """Box grouping at this point in validation."""
+    state: _SubtitleValidationState
+    """Cursors and selected characters at this point in validation."""
+
+
+@dataclass
+class _Edit:
+    """A saved action and the automatic changes it caused."""
+
+    sub_idx: int
+    """Subtitle on which the user acted."""
+    training: TrainingChanges
+    """Learned dimensions and spacing rules."""
+    rows: dict[int, _RowSnapshot] = field(default_factory=dict)
+    """Original state of each touched row."""
 
 
 class OcrValidationSession:
@@ -96,7 +133,7 @@ class OcrValidationSession:
             f"{self.series.outline_color})"
         )
         self.text_font_size_px = self.series.text_font_size
-        text = "".join(entry.text for entry in self.entries)
+        text = "".join(get_ocr_text(entry.text).plain for entry in self.entries)
         if RE_HANZI.search(text):
             self.text_letter_spacing_px = 10
         else:
@@ -108,11 +145,56 @@ class OcrValidationSession:
         self._detected_bboxes: dict[int, list[Bbox]] = {}
         self._states: dict[int, _SubtitleValidationState] = {}
         self._checked_training_revision = self.manager.training_revision
+        self._undo: deque[_Edit] = deque(maxlen=100)
+        self._redo: list[_Edit] = []
+        self._recording: _Edit | None = None
+        self.history_version = 0
+
+    @property
+    def redo_number(self) -> int | None:
+        """One-based subtitle number of the next redo, if available."""
+        if self._redo:
+            return self._redo[-1].sub_idx + 1
+        return None
+
+    @property
+    def undo_number(self) -> int | None:
+        """One-based subtitle number of the next undo, if available."""
+        if self._undo:
+            return self._undo[-1].sub_idx + 1
+        return None
 
     def prepare(self):
         """Scan subtitles and save the initial output before serving the editor."""
-        self.refresh_concerns()
-        self._save_outfile()
+        with self.manager.lock:
+            self.refresh_concerns()
+            self._save_outfile()
+
+    @contextmanager
+    def record_edit(self, sub_idx: int) -> Generator[None]:
+        """Keep the saved edit and all dependent rescans in one undo step.
+
+        Arguments:
+            sub_idx: subtitle receiving the action
+        Yields:
+            control to the validation action
+        """
+        with self.manager.record_training() as training:
+            edit = _Edit(sub_idx, training)
+            self._recording = edit
+            try:
+                self._remember_row(sub_idx)
+                yield
+            finally:
+                self._recording = None
+        if (
+            training.dimensions
+            or training.gaps
+            or self.entries[sub_idx] != edit.rows[sub_idx].entry
+        ):
+            self._undo.append(edit)
+            self._redo.clear()
+            self.history_version += 1
 
     def refresh_concerns(self) -> set[int]:
         """Recheck rows affected by training while retaining unchanged selections.
@@ -135,14 +217,16 @@ class OcrValidationSession:
                 previous = state.concern
                 previous_text = sub.text
                 previous_boxes = sub.bboxes
-                if not characters.isdisjoint(sub.text_with_newline):
+                if not characters.isdisjoint(get_ocr_text(sub.text).plain):
                     # A new shape can change how earlier boxes are grouped
+                    self._remember_row(sub_idx)
                     del self._states[sub_idx]
                     state = self._state(sub_idx)
                 elif (
                     isinstance(previous, GapConcern)
                     and (previous.char_1, previous.char_2) in pairs
                 ):
+                    self._remember_row(sub_idx)
                     self._scan_state(state)
                 else:
                     continue
@@ -150,22 +234,27 @@ class OcrValidationSession:
                 if (
                     isinstance(previous, CharDimsConcern)
                     and isinstance(current, CharDimsConcern)
-                    and previous.char == current.char
+                    and previous.char[0] == current.char[0]
                     and previous.char_idx == current.char_idx
                     and previous.bbox_idx == current.bbox_idx
                 ):
                     state.char_n_bboxes = previous.n_bboxes
+                    state.n_chars = len(previous.char)
                     selection = self._char_dims_concern(state)
-                    if selection.dims == previous.dims:
+                    if (
+                        selection.dims == previous.dims
+                        and selection.char == previous.char
+                    ):
                         state.concern = selection
                     else:
                         state.char_n_bboxes = current.n_bboxes
+                        state.n_chars = 1
                 if (
                     previous != state.concern
                     or previous_text != sub.text
                     or previous_boxes != sub.bboxes
                     or isinstance(previous, CharDimsConcern)
-                    and previous.char in characters
+                    and previous.char[0] in characters
                 ):
                     affected.add(sub_idx)
         return affected
@@ -188,18 +277,23 @@ class OcrValidationSession:
         if not isinstance(state.concern, CharDimsConcern):
             raise ValueError(f"Subtitle {sub_idx} has no character concern.")
 
-        if action == "expand":
-            state.char_n_bboxes = self._validated_n_bboxes(state, n_bboxes + 1)
-            state.concern = self._char_dims_concern(state)
-            return self.subtitle_row(sub_idx)
-        if action == "contract":
-            state.char_n_bboxes = self._validated_n_bboxes(state, n_bboxes - 1)
-            state.concern = self._char_dims_concern(state)
-            return self.subtitle_row(sub_idx)
+        if n_bboxes != state.concern.n_bboxes:
+            raise ValueError("The box selection has changed.")
         if action == "accept":
             self._accept_char_dims(state, n_bboxes)
             return self.subtitle_row(sub_idx)
-        raise ValueError(f"Unrecognized character concern action: {action}")
+        if action == "expand" and state.concern.can_expand:
+            state.char_n_bboxes += 1
+        elif action == "contract" and state.concern.can_contract:
+            state.char_n_bboxes -= 1
+        elif action == "add-char" and state.concern.can_add_char:
+            state.n_chars += 1
+        elif action == "remove-char" and state.n_chars > 1:
+            state.n_chars -= 1
+        else:
+            raise ValueError(f"Invalid character concern action: {action}")
+        state.concern = self._char_dims_concern(state)
+        return self.subtitle_row(sub_idx)
 
     def resolve_gap_concern(self, sub_idx: int, *, action: str) -> SubtitleRowView:
         """Resolve the current spacing concern for one subtitle.
@@ -225,6 +319,49 @@ class OcrValidationSession:
 
         self._replace_gap_text(cursor, expected_gap_chars, reset_state=True)
         return self.subtitle_row(sub_idx)
+
+    def restore_edit(self, *, action: str) -> int:
+        """Exchange the current rows and rules with an undo or redo entry.
+
+        Arguments:
+            action: undo or redo
+        Raises:
+            ValueError: if the requested action is unavailable
+        Returns:
+            one-based number of the restored subtitle
+        """
+        if action == "undo" and self._undo:
+            edit = self._undo[-1]
+        elif action == "redo" and self._redo:
+            edit = self._redo[-1]
+        else:
+            raise ValueError("No matching validation edit is available.")
+
+        # Restore the actual cursors. Rescanning here could relearn the undone rule.
+        self.manager.restore_training(edit.training, undo=action == "undo")
+        self._checked_training_revision = self.manager.training_revision
+        text_changed = False
+        for index, saved in edit.rows.items():
+            sub = self.series.events[index]
+            current = self.entries[index]
+            edit.rows[index] = _RowSnapshot(
+                current, sub.bboxes or [], self._states[index]
+            )
+            self._states[index] = saved.state
+            sub.bboxes = saved.boxes
+            if current != saved.entry:
+                self.entries[index] = saved.entry
+                sub.text = saved.entry.text
+                text_changed = True
+        if text_changed:
+            write_html_entries(self.dir_path, self.entries)
+            self._save_outfile()
+        if action == "undo":
+            self._redo.append(self._undo.pop())
+        else:
+            self._undo.append(self._redo.pop())
+        self.history_version += 1
+        return edit.sub_idx + 1
 
     def source_image(self, sub_idx: int) -> Image.Image:
         """Get the original subtitle image for an editor preview.
@@ -260,15 +397,26 @@ class OcrValidationSession:
         boxes = subtitle.bboxes or []
         concern = state.concern
         known_char_dims = ()
+        spacing_labels = None
         if isinstance(concern, CharDimsConcern):
             boxes = self._char_cursor(state).bbox_grp(concern.n_bboxes)
-            known_char_dims = tuple(
-                self.manager.char_dims_by_n.get(concern.n_bboxes, {}).get(
-                    concern.char, ()
-                )
-            )
+            if len(concern.char) > 1:
+                sizes = self.manager.char_grp_dims_by_n.get(len(concern.char), {})
+            else:
+                sizes = self.manager.char_dims_by_n.get(concern.n_bboxes, {})
+            known_char_dims = tuple(sizes.get(concern.char, ()))
         elif isinstance(concern, GapConcern):
-            boxes = self._gap_cursor(state).bbox_grp(2)
+            gap = self._gap_cursor(state)
+            boxes = gap.bbox_grp(2)
+            # Show whole boxes while training only their facing characters
+            groups = self._char_cursor(state).group_sizes
+            text = gap.text
+            left_end = concern.char_1_idx + 1
+            right_start = concern.char_2_idx
+            spacing_labels = (
+                text[left_end - groups.get(gap.bbox_1_idx, 1) : left_end],
+                text[right_start : right_start + groups.get(gap.bbox_2_idx, 1)],
+            )
         return SubtitleRowView(
             sub_idx=sub_idx,
             number=entry.index,
@@ -284,6 +432,7 @@ class OcrValidationSession:
             text_font_size_px=self.text_font_size_px,
             text_letter_spacing_px=self.text_letter_spacing_px,
             known_char_dims=known_char_dims,
+            spacing_labels=spacing_labels,
         )
 
     def update_text(self, sub_idx: int, text: str) -> SubtitleRowView:
@@ -296,7 +445,11 @@ class OcrValidationSession:
             updated subtitle row view model
         """
         self._validate_sub_idx(sub_idx)
-        if text != self.entries[sub_idx].text:
+        previous = self.entries[sub_idx].text
+        original = get_ocr_text(previous)
+        visible = text.replace("\\N", "\n")
+        if visible != original.plain:
+            text = original.edited(visible)
             self._set_text(sub_idx, text, reset_state=True)
         return self.subtitle_row(sub_idx)
 
@@ -354,13 +507,16 @@ class OcrValidationSession:
             n_bboxes: number of selected bboxes
         """
         cursor = self._char_cursor(state)
-        n_bboxes = self._validated_n_bboxes(state, n_bboxes)
         bbox_grp = cursor.bbox_grp(n_bboxes)
         dims = get_dims_tuple(bbox_grp)
-        merged_bbox = get_merged_bbox(bbox_grp)
-        cursor.bboxes[cursor.bbox_idx : cursor.bbox_idx + n_bboxes] = [merged_bbox]
-        self.manager.update_char_dims(cursor.char, dims)
-        cursor.advance(n_chars=1, n_bboxes=1)
+        if state.n_chars > 1:
+            self.manager.update_char_grp_dims(cursor.char_grp(state.n_chars), dims)
+        else:
+            merged_bbox = get_merged_bbox(bbox_grp)
+            cursor.bboxes[cursor.bbox_idx : cursor.bbox_idx + n_bboxes] = [merged_bbox]
+            self.manager.update_char_dims(cursor.char, dims)
+        cursor.advance(n_chars=state.n_chars, n_bboxes=1)
+        state.n_chars = 1
         state.char_n_bboxes = 1
         state.concern = None
         self._scan_state(state)
@@ -392,14 +548,21 @@ class OcrValidationSession:
         max_n_bboxes = self._max_n_bboxes(state)
         state.char_n_bboxes = min(state.char_n_bboxes, max_n_bboxes)
         dims = get_dims_tuple(cursor.bbox_grp(state.char_n_bboxes))
+        text = cursor.text
+        following = cursor.char_idx + state.n_chars
         return CharDimsConcern(
             sub_idx=state.sub_idx,
             char_idx=cursor.char_idx,
             bbox_idx=cursor.bbox_idx,
             n_bboxes=state.char_n_bboxes,
             max_n_bboxes=max_n_bboxes,
-            char=cursor.char,
+            char=cursor.char_grp(state.n_chars),
             dims=dims,
+            can_add_char=(
+                state.char_n_bboxes == 1
+                and following < len(text)
+                and not text[following].isspace()
+            ),
         )
 
     def _gap_cursor(self, state: _SubtitleValidationState) -> GapCursor:
@@ -504,6 +667,22 @@ class OcrValidationSession:
         configured = max(self.manager.char_dims_by_n.keys(), default=1)
         return max(1, min(available, configured))
 
+    def _remember_row(self, sub_idx: int):
+        """Save each affected row once, retaining the original image reference.
+
+        Arguments:
+            sub_idx: row about to change
+        """
+        edit = self._recording
+        if edit is None or sub_idx in edit.rows:
+            return
+        sub = self.series.events[sub_idx]
+        edit.rows[sub_idx] = _RowSnapshot(
+            self.entries[sub_idx],
+            (sub.bboxes or []).copy(),
+            deepcopy(self._states[sub_idx], {id(sub): sub}),
+        )
+
     def _scan_state(self, state: _SubtitleValidationState):
         """Scan a subtitle until the next unresolved concern.
 
@@ -517,7 +696,11 @@ class OcrValidationSession:
                 return
             state.phase = "gaps"
             cursor = self._char_cursor(state)
-            state.gap_cursor = GapCursor(sub=cursor.sub, sub_idx=state.sub_idx)
+            state.gap_cursor = GapCursor(
+                sub=cursor.sub,
+                sub_idx=state.sub_idx,
+                pending_groups=cursor.group_sizes.copy(),
+            )
 
         if state.phase == "gaps":
             gap_concern = self._scan_gaps(state)
@@ -536,7 +719,7 @@ class OcrValidationSession:
             next concern, or None when character validation is complete
         """
         cursor = self._char_cursor(state)
-        while cursor.char_idx < len(cursor.sub.text_with_newline):
+        while cursor.char_idx < len(cursor.text):
             if cursor.char in WHITESPACE_CHARS or cursor.char == "\n":
                 cursor.advance(n_chars=1, n_bboxes=0)
                 continue
@@ -571,21 +754,11 @@ class OcrValidationSession:
             next concern, or None when gap validation is complete
         """
         cursor = self._gap_cursor(state)
-        while cursor.char_1_idx < len(cursor.sub.text_with_newline) - 1:
+        while cursor.char_1_idx < len(cursor.text) - 1:
             prepared = cursor.prepare_gap()
             if prepared is None:
                 return None
             bbox_1, bbox_2 = prepared
-
-            if len(cursor.gap_chars) == 0:
-                char_grp = f"{cursor.char_1}{cursor.char_2}"
-                dims = get_dims_tuple(bbox_1)
-                ok_dims = self.manager.char_grp_dims_by_n.get(2, {}).get(
-                    char_grp, set()
-                )
-                if dims in ok_dims:
-                    cursor.char_1_idx += 1
-                    continue
 
             cursor.gap = bbox_2.x1 - bbox_1.x2
             if cursor.gap < 0:
@@ -697,13 +870,7 @@ class OcrValidationSession:
             replacement: replacement gap text
             reset_state: whether to rebuild this subtitle's validation state
         """
-        text = cursor.sub.text_with_newline
-        start_idx = cursor.char_1_idx + 1
-        end_idx = cursor.char_2_idx
-        updated_text = f"{text[:start_idx]}{replacement}{text[end_idx:]}"
-        cursor.sub.text = updated_text.replace("\n", "\\N")
-        cursor.char_2_idx = start_idx + len(replacement)
-        cursor.gap_chars = replacement
+        cursor.replace_gap(replacement)
         self._set_text(cursor.sub_idx, cursor.sub.text, reset_state=reset_state)
 
     def _resolve_adjacent_gap_action(
@@ -775,21 +942,6 @@ class OcrValidationSession:
                 )
             return cursor.expected_space
         raise ValueError(f"Unrecognized tab gap action: {action}")
-
-    def _validated_n_bboxes(
-        self, state: _SubtitleValidationState, n_bboxes: int
-    ) -> int:
-        """Validate and clamp a bbox selection count.
-
-        Arguments:
-            state: subtitle validation state
-            n_bboxes: requested bbox count
-        Returns:
-            validated bbox count
-        """
-        if n_bboxes < 1:
-            return 1
-        return min(n_bboxes, self._max_n_bboxes(state))
 
     def _validate_sub_idx(self, sub_idx: int):
         """Validate a subtitle index.

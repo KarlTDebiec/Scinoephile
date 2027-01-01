@@ -4,10 +4,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from scinoephile.image.bbox import Bbox
 from scinoephile.image.subtitles import ImageSubtitle
+
+from .ocr_text import get_ocr_text
 
 __all__ = ["CharCursor"]
 
@@ -31,6 +33,8 @@ class CharCursor:
     """Current character index."""
     bbox_idx: int = 0
     """Current bbox index."""
+    group_sizes: dict[int, int] = field(default_factory=dict, init=False)
+    """Character counts for grouped boxes, keyed by box position."""
 
     @property
     def bboxes(self) -> list[Bbox]:
@@ -42,13 +46,18 @@ class CharCursor:
     @property
     def char(self) -> str:
         """Current character."""
-        return self.sub.text_with_newline[self.char_idx]
+        return self.text[self.char_idx]
 
     @property
     def intro_msg(self) -> str:
         """Message intro for the current character index."""
-        text = self.sub.text_with_newline.replace(chr(10), "\\n")
+        text = self.text.replace(chr(10), "\\n")
         return f"Sub {self.sub_idx + 1:4d} | Char {self.char_idx + 1:2d} | {text}"
+
+    @property
+    def text(self) -> str:
+        """Visible characters paired with the detected boxes."""
+        return get_ocr_text(self.sub.text).plain
 
     def advance(self, *, n_chars: int, n_bboxes: int):
         """Advance cursor indices.
@@ -57,6 +66,8 @@ class CharCursor:
             n_chars: number of characters to advance
             n_bboxes: number of bboxes to advance
         """
+        if n_chars > 1 and n_bboxes == 1:
+            self.group_sizes[self.bbox_idx] = n_chars
         self.char_idx += n_chars
         self.bbox_idx += n_bboxes
 
@@ -78,4 +89,4 @@ class CharCursor:
         Returns:
             character group
         """
-        return self.sub.text_with_newline[self.char_idx : self.char_idx + n_chars]
+        return self.text[self.char_idx : self.char_idx + n_chars]

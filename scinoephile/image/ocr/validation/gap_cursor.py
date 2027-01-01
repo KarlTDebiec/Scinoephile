@@ -4,13 +4,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from scinoephile.core.text import WHITESPACE_CHARS
 from scinoephile.image.bbox import Bbox
 from scinoephile.image.subtitles import ImageSubtitle
 
 from .char_pair_gaps import get_expected_space, get_expected_tab
+from .ocr_text import get_ocr_text
 
 __all__ = ["GapCursor"]
 
@@ -30,6 +31,7 @@ class GapCursor:
         char_2: second character
         gap: gap size
         gap_chars: observed gap characters
+        pending_groups: character counts for grouped boxes still to visit
     """
 
     sub: ImageSubtitle
@@ -56,6 +58,8 @@ class GapCursor:
     """Gap size."""
     gap_chars: str = ""
     """Observed gap characters."""
+    pending_groups: dict[int, int] = field(default_factory=dict)
+    """Remaining multi-character boxes from the character scan."""
 
     @property
     def bboxes(self) -> list[Bbox]:
@@ -115,13 +119,18 @@ class GapCursor:
     @property
     def gap_slice(self) -> str:
         """Gap substring between char_1 and char_2."""
-        return self.sub.text_with_newline[self.char_1_idx + 1 : self.char_2_idx]
+        return self.text[self.char_1_idx + 1 : self.char_2_idx]
 
     @property
     def intro_msg(self) -> str:
         """Message intro for the first character index."""
-        text = self.sub.text_with_newline.replace(chr(10), "\\n")
+        text = self.text.replace(chr(10), "\\n")
         return f"Sub {self.sub_idx + 1:4d} | Char {self.char_1_idx + 1:2d} | {text}"
+
+    @property
+    def text(self) -> str:
+        """Visible characters on both sides of the gap."""
+        return get_ocr_text(self.sub.text).plain
 
     def advance(self):
         """Advance to the next gap."""
@@ -157,17 +166,34 @@ class GapCursor:
             return None
         return self.bbox_1, self.bbox_2
 
+    def replace_gap(self, replacement: str):
+        """Update the visible gap without dropping italic overrides.
+
+        Arguments:
+            replacement: spacing to insert between the two boxes
+        """
+        original = get_ocr_text(self.sub.text)
+        start = self.char_1_idx + 1
+        updated = (
+            f"{original.plain[:start]}{replacement}{original.plain[self.char_2_idx :]}"
+        )
+        self.sub.text = original.edited(updated)
+        self.char_2_idx = start + len(replacement)
+        self.gap_chars = replacement
+
     def seek_char_1(self) -> bool:
         """Seek next non-whitespace character for char_1.
 
         Returns:
             whether a character was found
         """
-        text = self.sub.text_with_newline
+        text = self.text
         while self.char_1_idx < len(text) and (
             text[self.char_1_idx] in WHITESPACE_CHARS or text[self.char_1_idx] == "\n"
         ):
             self.char_1_idx += 1
+        # Apply each group's offset once, even when rechecking the same gap
+        self.char_1_idx += self.pending_groups.pop(self.bbox_1_idx, 1) - 1
         if self.char_1_idx >= len(text) - 1:
             return False
         self.char_1 = text[self.char_1_idx]
@@ -179,7 +205,7 @@ class GapCursor:
         Returns:
             whether a character was found
         """
-        text = self.sub.text_with_newline
+        text = self.text
         self.char_2_idx = self.char_1_idx + 1
         while self.char_2_idx < len(text) and (
             text[self.char_2_idx] in WHITESPACE_CHARS or text[self.char_2_idx] == "\n"

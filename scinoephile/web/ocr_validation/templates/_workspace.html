@@ -1,8 +1,11 @@
 {% from 'shared/_controls.html' import toggle_blocks %}
 {% from 'shared/_filters.html' import filter_toolbar %}
-<main id="workspace" hx-history-elt hx-history="false">
+<main id="workspace"
+      hx-history-elt
+      hx-history="false"
+      {% if restored %}data-restored-subtitle="{{ restored }}"{% endif %}>
+  <h1>{{ title }}</h1>
   <header>
-    <h1>{{ title }}</h1>
     <div id="messages" class="error" role="status"></div>
     {% call(slot) filter_toolbar("ocr-search", query, status != "all" or query, "Text, subtitle number, or block number", {"status": "all"}) %}
       {% if slot == "options" %}
@@ -12,6 +15,7 @@
       {% endif %}
     {% endcall %}
     <nav class="editor-toolbar ocr-operations" aria-label="Operations">
+      {% include "_history.html" %}
       <div class="ocr-appearance" data-ocr-appearance-controls hidden>
         <label>
           Font size (px)

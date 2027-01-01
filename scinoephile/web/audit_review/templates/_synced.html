@@ -1,5 +1,8 @@
 {% from 'shared/_controls.html' import save_status %}
 {{ save_status("sync-" ~ row.key) }}
+{% with shared_oob=true %}
+  {% include "_shared.html" %}
+{% endwith %}
 <input id="version-{{ row.key }}"
        type="hidden"
        name="version"
@@ -10,5 +13,5 @@
        data-verified="{{ 'true' if row.verified else 'false' }}"
        hx-swap-oob="outerHTML">
 {% set differences = row|audit_differences %}
-<pre id="original-diff-{{ row.key }}" hx-swap-oob="outerHTML">{% for text, kind in differences[0] %}<span class="diff-{{ kind }}">{{ text }}</span>{% endfor %}</pre>
+<pre id="original-diff-{{ row.key }}" hx-swap-oob="outerHTML" aria-hidden="true">{% for text, kind in differences[0] %}<span class="diff-{{ kind }}">{{ text }}</span>{% endfor %}</pre>
 <pre id="proofread-diff-{{ row.key }}" aria-hidden="true" hx-swap-oob="outerHTML">{% for text, kind in differences[1] %}<span class="diff-{{ kind }}">{{ text }}</span>{% endfor %}</pre>
