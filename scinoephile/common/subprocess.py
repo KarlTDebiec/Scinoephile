@@ -6,9 +6,11 @@ from __future__ import annotations
 
 import ctypes
 import os
+import shlex
 import signal
 import sys
 from collections.abc import Iterable, Mapping
+from ctypes import POINTER, byref, c_int, c_void_p, c_wchar_p
 from importlib import import_module
 from logging import getLogger
 from os import read, set_blocking
@@ -18,7 +20,7 @@ from threading import Event, Thread
 from time import monotonic
 from typing import IO
 
-__all__ = ["run_command", "run_command_live"]
+__all__ = ["run_command", "run_command_live", "split_command"]
 
 logger = getLogger(__name__)
 _CLEANUP_TIMEOUT = 1.0
@@ -140,6 +142,39 @@ def run_command_live(
         )
 
     return exitcode, stdout_str, stderr_str
+
+
+def split_command(command: str) -> list[str]:
+    """Split a multiline command using the platform's quoting rules.
+
+    Arguments:
+        command: executable and arguments, one or more lines
+    Returns:
+        argument list for subprocess execution
+    Raises:
+        ValueError: if the command cannot be parsed
+    """
+    command = " ".join(command.splitlines()).strip()
+    if not command:
+        return []
+    if sys.platform != "win32":
+        return shlex.split(command)
+
+    argc = c_int()
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    shell32.CommandLineToArgvW.argtypes = [c_wchar_p, POINTER(c_int)]
+    shell32.CommandLineToArgvW.restype = POINTER(c_wchar_p)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.LocalFree.argtypes = [c_void_p]
+    kernel32.LocalFree.restype = c_void_p
+
+    argv = shell32.CommandLineToArgvW(command, byref(argc))
+    if not argv:
+        raise ValueError(f"Could not split command: {command}")
+    try:
+        return [argv[index] for index in range(argc.value)]
+    finally:
+        kernel32.LocalFree(argv)
 
 
 def _collect_output(
